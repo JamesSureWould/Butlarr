@@ -1,6 +1,6 @@
 {
-  "name": "",
-  "description": "",
+  "name": "Butlarr",
+  "description": "Self-hosted automated missing and cutoff-unmet media hunter for Radarr, Sonarr, Lidarr, Readarr, and Whisparr.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

@@ -1,0 +1,1088 @@
+import type { AppLogger } from './logger.ts';
+import { maskApiKey } from './security.ts';
+import type {
+  ApiVersion,
+  AppType,
+  CommandResult,
+  InstanceRecord,
+  MediaItem,
+  MediaType,
+  QueueStatus,
+  SelectionStrategy,
+  SonarrSearchMode,
+  SystemInfo,
+  WhisparrMode,
+} from './types.ts';
+
+export class ArrClientError extends Error {
+  readonly statusCode: number | null;
+  readonly endpoint: string | null;
+
+  constructor(
+    message: string,
+    options?: { statusCode?: number | null; endpoint?: string | null },
+  ) {
+    super(message);
+    this.name = 'ArrClientError';
+    this.statusCode = options?.statusCode ?? null;
+    this.endpoint = options?.endpoint ?? null;
+  }
+}
+
+export class ArrAuthError extends ArrClientError {
+  constructor(message: string, statusCode: number, endpoint: string) {
+    super(message, { statusCode, endpoint });
+    this.name = 'ArrAuthError';
+  }
+}
+
+export class ArrConnectionError extends ArrClientError {
+  constructor(message: string, endpoint: string) {
+    super(message, { statusCode: null, endpoint });
+    this.name = 'ArrConnectionError';
+  }
+}
+
+export class ArrApiError extends ArrClientError {
+  constructor(message: string, statusCode: number | null, endpoint: string) {
+    super(message, { statusCode, endpoint });
+    this.name = 'ArrApiError';
+  }
+}
+
+function parseIsoTimestamp(value: unknown): number | null {
+  if (typeof value !== 'string' || !value.trim()) {
+    return null;
+  }
+  const ms = Date.parse(value);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+function shuffleInPlace<T>(items: T[]): T[] {
+  for (let i = items.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = items[i];
+    items[i] = items[j];
+    items[j] = tmp;
+  }
+  return items;
+}
+
+export function sortMediaItems(
+  items: MediaItem[],
+  strategy: SelectionStrategy,
+): MediaItem[] {
+  const copy = [...items];
+  if (strategy === 'random') {
+    return shuffleInPlace(copy);
+  }
+  if (strategy === 'newest_first') {
+    return copy.sort((a, b) => {
+      if (a.sortDate === null && b.sortDate === null) return 0;
+      if (a.sortDate === null) return 1;
+      if (b.sortDate === null) return -1;
+      return b.sortDate - a.sortDate;
+    });
+  }
+  return copy.sort((a, b) => {
+    if (a.sortDate === null && b.sortDate === null) return 0;
+    if (a.sortDate === null) return 1;
+    if (b.sortDate === null) return -1;
+    return a.sortDate - b.sortDate;
+  });
+}
+
+export interface WantedQueryOptions {
+  strategy: SelectionStrategy;
+  limit: number;
+  excludeIds: Set<string>;
+  monitoredOnly: boolean;
+  skipUnreleased: boolean;
+}
+
+export interface BaseClientConfig {
+  baseUrl: string;
+  apiKey: string;
+  apiVersion?: ApiVersion;
+  timeoutSeconds?: number;
+  instanceId?: number | null;
+  logger?: AppLogger;
+}
+
+export abstract class BaseArrClient {
+  abstract readonly appType: AppType;
+  abstract readonly defaultApiVersion: ApiVersion;
+  readonly defaultSortKey: string | null = null;
+
+  protected readonly baseUrl: string;
+  protected readonly apiKey: string;
+  protected readonly apiVersion: ApiVersion;
+  protected readonly timeoutMs: number;
+  protected readonly instanceId: number | null;
+  protected readonly logger?: AppLogger;
+
+  constructor(config: BaseClientConfig, fallbackVersion: ApiVersion) {
+    this.baseUrl = config.baseUrl.trim().replace(/\/+$/, '');
+    this.apiKey = config.apiKey.trim();
+    this.apiVersion = config.apiVersion ?? fallbackVersion;
+    this.timeoutMs = Math.max(5000, Math.floor((config.timeoutSeconds ?? 30) * 1000));
+    this.instanceId = config.instanceId ?? null;
+    this.logger = config.logger;
+  }
+
+  protected buildUrl(endpoint: string, params?: Record<string, string | number>): string {
+    const cleanEndpoint = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
+    const url = new URL(`${this.baseUrl}/api/${this.apiVersion}${cleanEndpoint}`);
+    if (params) {
+      for (const [key, value] of Object.entries(params)) {
+        url.searchParams.set(key, String(value));
+      }
+    }
+    return url.toString();
+  }
+
+  protected async requestJson(
+    method: 'GET' | 'POST',
+    endpoint: string,
+    options?: {
+      params?: Record<string, string | number>;
+      body?: Record<string, unknown>;
+    },
+  ): Promise<unknown> {
+    const targetUrl = this.buildUrl(endpoint, options?.params);
+    const headers: Record<string, string> = {
+      'X-Api-Key': this.apiKey,
+      Accept: 'application/json',
+      'User-Agent': 'Butlarr/1.0',
+    };
+
+    let bodyText: string | undefined;
+    if (options?.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      bodyText = JSON.stringify(options.body);
+    }
+
+    let response: Response;
+    try {
+      response = await fetch(targetUrl, {
+        method,
+        headers,
+        body: bodyText,
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch (err) {
+      const errorName = err instanceof Error ? err.name : 'Error';
+      if (errorName === 'TimeoutError' || errorName === 'AbortError') {
+        throw new ArrConnectionError(
+          `Timed out after ${Math.round(this.timeoutMs / 1000)}s calling ${this.appType} ${endpoint}`,
+          endpoint,
+        );
+      }
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new ArrConnectionError(
+        `Network error calling ${this.appType} ${endpoint}: ${detail}`,
+        endpoint,
+      );
+    }
+
+    if (response.status === 401 || response.status === 403) {
+      throw new ArrAuthError(
+        `Authentication rejected (${response.status}) for ${this.appType} using key ${maskApiKey(this.apiKey)}`,
+        response.status,
+        endpoint,
+      );
+    }
+
+    const rawText = await response.text();
+    if (!response.ok) {
+      const snippet = rawText
+        .trim()
+        .replace(/\s+/g, ' ')
+        .slice(0, 200)
+        .split(this.apiKey)
+        .join(maskApiKey(this.apiKey));
+      throw new ArrApiError(
+        `${this.appType} returned HTTP ${response.status} on ${endpoint}${snippet ? `: ${snippet}` : ''}`,
+        response.status,
+        endpoint,
+      );
+    }
+
+    if (response.status === 204 || !rawText.trim()) {
+      return null;
+    }
+
+    try {
+      return JSON.parse(rawText);
+    } catch {
+      throw new ArrApiError(
+        `${this.appType} returned invalid JSON on ${endpoint}`,
+        response.status,
+        endpoint,
+      );
+    }
+  }
+
+  async testConnection(): Promise<SystemInfo> {
+    const data = await this.requestJson('GET', '/system/status');
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new ArrApiError(
+        `Unexpected /system/status response from ${this.appType}`,
+        null,
+        '/system/status',
+      );
+    }
+    const obj = data as Record<string, unknown>;
+    return {
+      appName:
+        typeof obj.appName === 'string' && obj.appName.trim()
+          ? obj.appName
+          : this.appType.charAt(0).toUpperCase() + this.appType.slice(1),
+      version: typeof obj.version === 'string' ? obj.version : 'unknown',
+      branch: typeof obj.branch === 'string' ? obj.branch : null,
+      instanceName: typeof obj.instanceName === 'string' ? obj.instanceName : null,
+    };
+  }
+
+  async getQueueStatus(): Promise<QueueStatus> {
+    try {
+      const data = await this.requestJson('GET', '/queue/status');
+      if (data && typeof data === 'object' && !Array.isArray(data)) {
+        const obj = data as Record<string, unknown>;
+        if (typeof obj.totalCount === 'number' || typeof obj.count === 'number') {
+          const total =
+            typeof obj.totalCount === 'number'
+              ? obj.totalCount
+              : Number(obj.count ?? 0);
+          const count = typeof obj.count === 'number' ? obj.count : total;
+          return { totalCount: total, count };
+        }
+      }
+    } catch (err) {
+      if (
+        !(err instanceof ArrApiError) ||
+        (err.statusCode !== 404 && err.statusCode !== 405 && err.statusCode !== 500)
+      ) {
+        throw err;
+      }
+      this.logger?.warning(
+        'arrClient',
+        `Falling back from /queue/status to /queue on ${this.appType} (HTTP ${err.statusCode})`,
+        this.instanceId,
+      );
+    }
+
+    const fallback = await this.requestJson('GET', '/queue', {
+      params: { page: 1, pageSize: 1 },
+    });
+    if (!fallback || typeof fallback !== 'object' || Array.isArray(fallback)) {
+      throw new ArrApiError(
+        `Unexpected /queue response from ${this.appType}`,
+        null,
+        '/queue',
+      );
+    }
+    const totalRecords = Number(
+      (fallback as Record<string, unknown>).totalRecords ?? 0,
+    );
+    return { totalCount: totalRecords, count: totalRecords };
+  }
+
+  async postCommand(payload: Record<string, unknown>): Promise<CommandResult> {
+    const data = await this.requestJson('POST', '/command', { body: payload });
+    const fallbackName = String(payload.name ?? 'Search');
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
+      const obj = data as Record<string, unknown>;
+      return {
+        commandName: typeof obj.name === 'string' ? obj.name : fallbackName,
+        commandId: typeof obj.id === 'number' ? obj.id : null,
+        status: typeof obj.status === 'string' ? obj.status : 'queued',
+      };
+    }
+    return { commandName: fallbackName, commandId: null, status: 'queued' };
+  }
+
+  protected async fetchWantedPage(
+    endpoint: string,
+    options: {
+      page: number;
+      pageSize: number;
+      sortKey?: string | null;
+      sortDirection?: 'ascending' | 'descending' | null;
+      extraParams?: Record<string, string | number>;
+    },
+  ): Promise<{ records: Record<string, unknown>[]; totalRecords: number; usedSort: boolean }> {
+    const baseParams: Record<string, string | number> = {
+      page: options.page,
+      pageSize: options.pageSize,
+      ...(options.extraParams ?? {}),
+    };
+
+    const sortedParams: Record<string, string | number> = { ...baseParams };
+    let usedSort = false;
+    if (options.sortKey && options.sortDirection) {
+      sortedParams.sortKey = options.sortKey;
+      sortedParams.sortDirection = options.sortDirection;
+      usedSort = true;
+    }
+
+    let data: unknown;
+    try {
+      data = await this.requestJson('GET', endpoint, { params: sortedParams });
+    } catch (err) {
+      if (
+        usedSort &&
+        err instanceof ArrApiError &&
+        (err.statusCode === 400 || err.statusCode === 500)
+      ) {
+        this.logger?.warning(
+          'arrClient',
+          `${this.appType} ${endpoint} rejected sortKey=${options.sortKey} (HTTP ${err.statusCode}); retrying unsorted`,
+          this.instanceId,
+        );
+        data = await this.requestJson('GET', endpoint, { params: baseParams });
+        usedSort = false;
+      } else {
+        throw err;
+      }
+    }
+
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new ArrApiError(
+        `Expected paginated object from ${this.appType} ${endpoint}`,
+        null,
+        endpoint,
+      );
+    }
+
+    const obj = data as Record<string, unknown>;
+    const rawRecords = Array.isArray(obj.records) ? obj.records : [];
+    const records = rawRecords.filter(
+      (r): r is Record<string, unknown> => Boolean(r) && typeof r === 'object',
+    );
+    const totalRecords =
+      typeof obj.totalRecords === 'number' ? obj.totalRecords : records.length;
+
+    return { records, totalRecords, usedSort };
+  }
+
+  protected async collectPaginatedWanted(
+    endpoint: string,
+    options: WantedQueryOptions,
+    parseRecords: (records: Record<string, unknown>[]) => MediaItem[],
+    extraParams?: Record<string, string | number>,
+  ): Promise<MediaItem[]> {
+    if (options.limit <= 0) {
+      return [];
+    }
+
+    const pageSize = 50;
+    const maxPages = 8;
+
+    if (options.strategy === 'random') {
+      const probe = await this.fetchWantedPage(endpoint, {
+        page: 1,
+        pageSize: 1,
+        extraParams,
+      });
+      if (probe.totalRecords <= 0) {
+        return [];
+      }
+      const totalPages = Math.max(1, Math.ceil(probe.totalRecords / pageSize));
+      const candidatePages = shuffleInPlace(
+        Array.from({ length: totalPages }, (_, idx) => idx + 1),
+      );
+      const collected: MediaItem[] = [];
+      const seen = new Set<string>();
+
+      for (const page of candidatePages.slice(0, maxPages)) {
+        const res = await this.fetchWantedPage(endpoint, {
+          page,
+          pageSize,
+          extraParams,
+        });
+        const parsed = shuffleInPlace(parseRecords(res.records));
+        for (const item of parsed) {
+          if (options.excludeIds.has(item.externalId) || seen.has(item.externalId)) {
+            continue;
+          }
+          seen.add(item.externalId);
+          collected.push(item);
+          if (collected.length >= options.limit) {
+            return collected;
+          }
+        }
+      }
+      return collected;
+    }
+
+    const sortDirection =
+      options.strategy === 'newest_first' ? 'descending' : 'ascending';
+    let usedServerSort = true;
+    const collected: MediaItem[] = [];
+    const seen = new Set<string>();
+
+    for (let page = 1; page <= maxPages; page += 1) {
+      const res = await this.fetchWantedPage(endpoint, {
+        page,
+        pageSize,
+        sortKey: usedServerSort ? this.defaultSortKey : null,
+        sortDirection: usedServerSort ? sortDirection : null,
+        extraParams,
+      });
+      if (!res.usedSort) {
+        usedServerSort = false;
+      }
+      if (res.records.length === 0) {
+        break;
+      }
+
+      for (const item of parseRecords(res.records)) {
+        if (options.excludeIds.has(item.externalId) || seen.has(item.externalId)) {
+          continue;
+        }
+        seen.add(item.externalId);
+        collected.push(item);
+      }
+
+      if (usedServerSort && collected.length >= options.limit) {
+        break;
+      }
+      if (page * pageSize >= res.totalRecords) {
+        break;
+      }
+    }
+
+    const finalItems = usedServerSort
+      ? collected
+      : sortMediaItems(collected, options.strategy);
+    return finalItems.slice(0, options.limit);
+  }
+
+  abstract getMissing(options: WantedQueryOptions): Promise<MediaItem[]>;
+  abstract getCutoffUnmet(options: WantedQueryOptions): Promise<MediaItem[]>;
+  abstract triggerSearch(item: MediaItem): Promise<CommandResult>;
+}
+
+function buildQualityRankMap(profile: Record<string, unknown>): Map<number, number> {
+  const rankMap = new Map<number, number>();
+  const items = Array.isArray(profile.items) ? profile.items : [];
+  items.forEach((rawEntry, rank) => {
+    if (!rawEntry || typeof rawEntry !== 'object') return;
+    const entry = rawEntry as Record<string, unknown>;
+    if (typeof entry.id === 'number') {
+      rankMap.set(entry.id, rank);
+    }
+    if (entry.quality && typeof entry.quality === 'object') {
+      const qid = (entry.quality as Record<string, unknown>).id;
+      if (typeof qid === 'number') {
+        rankMap.set(qid, rank);
+      }
+    }
+    if (Array.isArray(entry.items)) {
+      for (const sub of entry.items) {
+        if (!sub || typeof sub !== 'object') continue;
+        const subQuality = (sub as Record<string, unknown>).quality;
+        if (subQuality && typeof subQuality === 'object') {
+          const subId = (subQuality as Record<string, unknown>).id;
+          if (typeof subId === 'number') {
+            rankMap.set(subId, rank);
+          }
+        }
+      }
+    }
+  });
+  return rankMap;
+}
+
+function isMovieCutoffUnmet(
+  movie: Record<string, unknown>,
+  profilesById: Map<number, Record<string, unknown>>,
+): boolean {
+  if (!movie.hasFile) return false;
+  const movieFile = movie.movieFile;
+  if (!movieFile || typeof movieFile !== 'object') return false;
+  const fileObj = movieFile as Record<string, unknown>;
+
+  if (fileObj.qualityCutoffNotMet === true) {
+    return true;
+  }
+
+  const profileId = movie.qualityProfileId;
+  if (typeof profileId !== 'number') return false;
+  const profile = profilesById.get(profileId);
+  if (!profile || profile.upgradeAllowed !== true) return false;
+
+  const rankMap = buildQualityRankMap(profile);
+  const cutoffId = profile.cutoff;
+  const outerQuality = fileObj.quality;
+  const innerQuality =
+    outerQuality && typeof outerQuality === 'object'
+      ? (outerQuality as Record<string, unknown>).quality
+      : null;
+  const currentQualityId =
+    innerQuality && typeof innerQuality === 'object'
+      ? (innerQuality as Record<string, unknown>).id
+      : null;
+
+  if (
+    typeof cutoffId === 'number' &&
+    typeof currentQualityId === 'number' &&
+    rankMap.has(cutoffId) &&
+    rankMap.has(currentQualityId)
+  ) {
+    if ((rankMap.get(currentQualityId) ?? 0) < (rankMap.get(cutoffId) ?? 0)) {
+      return true;
+    }
+  }
+
+  if (
+    typeof profile.cutoffFormatScore === 'number' &&
+    typeof fileObj.customFormatScore === 'number' &&
+    fileObj.customFormatScore < profile.cutoffFormatScore
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function extractMovieSortDate(movie: Record<string, unknown>): number | null {
+  for (const field of [
+    'digitalRelease',
+    'physicalRelease',
+    'inCinemas',
+    'releaseDate',
+    'added',
+  ]) {
+    const parsed = parseIsoTimestamp(movie[field]);
+    if (parsed !== null) return parsed;
+  }
+  if (typeof movie.year === 'number' && movie.year >= 1880 && movie.year <= 2200) {
+    return Date.UTC(movie.year, 0, 1);
+  }
+  return null;
+}
+
+export class RadarrClient extends BaseArrClient {
+  readonly appType: AppType = 'radarr';
+  readonly defaultApiVersion: ApiVersion = 'v3';
+  protected readonly itemMediaType: MediaType = 'movie';
+
+  constructor(config: BaseClientConfig) {
+    super(config, 'v3');
+  }
+
+  protected async getAllMovies(): Promise<Record<string, unknown>[]> {
+    const data = await this.requestJson('GET', '/movie');
+    if (!Array.isArray(data)) {
+      throw new ArrApiError(
+        `Expected movie list from ${this.appType} /movie`,
+        null,
+        '/movie',
+      );
+    }
+    return data.filter(
+      (item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object',
+    );
+  }
+
+  protected async getQualityProfiles(): Promise<Map<number, Record<string, unknown>>> {
+    const data = await this.requestJson('GET', '/qualityprofile');
+    if (!Array.isArray(data)) {
+      throw new ArrApiError(
+        `Expected profile list from ${this.appType} /qualityprofile`,
+        null,
+        '/qualityprofile',
+      );
+    }
+    const map = new Map<number, Record<string, unknown>>();
+    for (const item of data) {
+      if (item && typeof item === 'object' && typeof (item as Record<string, unknown>).id === 'number') {
+        map.set((item as Record<string, unknown>).id as number, item as Record<string, unknown>);
+      }
+    }
+    return map;
+  }
+
+  protected toMovieMediaItem(movie: Record<string, unknown>): MediaItem | null {
+    const rawId = movie.id;
+    if (typeof rawId !== 'number') return null;
+    const baseTitle =
+      typeof movie.title === 'string' && movie.title.trim()
+        ? movie.title.trim()
+        : `Movie #${rawId}`;
+    const year = typeof movie.year === 'number' && movie.year > 0 ? ` (${movie.year})` : '';
+    return {
+      externalId: String(rawId),
+      mediaType: this.itemMediaType,
+      title: `${baseTitle}${year}`,
+      sortDate: extractMovieSortDate(movie),
+      rawId,
+      parentId: null,
+      seasonNumber: null,
+    };
+  }
+
+  async getMissing(options: WantedQueryOptions): Promise<MediaItem[]> {
+    if (options.limit <= 0) return [];
+    const movies = await this.getAllMovies();
+    const candidates: MediaItem[] = [];
+
+    for (const movie of movies) {
+      if (options.monitoredOnly && movie.monitored !== true) continue;
+      if (movie.hasFile === true) continue;
+      if (options.skipUnreleased && movie.isAvailable === false) continue;
+
+      const item = this.toMovieMediaItem(movie);
+      if (!item || options.excludeIds.has(item.externalId)) continue;
+      candidates.push(item);
+    }
+
+    return sortMediaItems(candidates, options.strategy).slice(0, options.limit);
+  }
+
+  async getCutoffUnmet(options: WantedQueryOptions): Promise<MediaItem[]> {
+    if (options.limit <= 0) return [];
+    const [movies, profiles] = await Promise.all([
+      this.getAllMovies(),
+      this.getQualityProfiles(),
+    ]);
+    const candidates: MediaItem[] = [];
+
+    for (const movie of movies) {
+      if (options.monitoredOnly && movie.monitored !== true) continue;
+      if (!isMovieCutoffUnmet(movie, profiles)) continue;
+
+      const item = this.toMovieMediaItem(movie);
+      if (!item || options.excludeIds.has(item.externalId)) continue;
+      candidates.push(item);
+    }
+
+    return sortMediaItems(candidates, options.strategy).slice(0, options.limit);
+  }
+
+  async triggerSearch(item: MediaItem): Promise<CommandResult> {
+    if (item.rawId === null) {
+      throw new ArrApiError(
+        `Cannot trigger MoviesSearch without numeric ID for ${item.title}`,
+        null,
+        '/command',
+      );
+    }
+    return this.postCommand({ name: 'MoviesSearch', movieIds: [item.rawId] });
+  }
+}
+
+export class SonarrClient extends BaseArrClient {
+  readonly appType: AppType = 'sonarr';
+  readonly defaultApiVersion: ApiVersion = 'v3';
+  readonly defaultSortKey = 'airDateUtc';
+  private readonly searchMode: SonarrSearchMode;
+
+  constructor(config: BaseClientConfig & { searchMode?: SonarrSearchMode }) {
+    super(config, 'v3');
+    this.searchMode = config.searchMode ?? 'episode';
+  }
+
+  private parseRecords(records: Record<string, unknown>[]): MediaItem[] {
+    if (this.searchMode === 'season') {
+      const grouped = new Map<string, MediaItem>();
+      for (const ep of records) {
+        const seriesId = ep.seriesId;
+        const seasonNum = ep.seasonNumber;
+        if (typeof seriesId !== 'number' || typeof seasonNum !== 'number') continue;
+        if (seasonNum === 0) continue; // Skip Specials in SeasonSearch mode
+
+        const key = `series:${seriesId}:season:${seasonNum}`;
+        const airMs = parseIsoTimestamp(ep.airDateUtc ?? ep.airDate);
+        const existing = grouped.get(key);
+        if (existing) {
+          if (airMs !== null && (existing.sortDate === null || airMs > existing.sortDate)) {
+            existing.sortDate = airMs;
+          }
+          continue;
+        }
+
+        const series =
+          ep.series && typeof ep.series === 'object'
+            ? (ep.series as Record<string, unknown>)
+            : {};
+        const seriesTitle =
+          typeof series.title === 'string' && series.title.trim()
+            ? series.title.trim()
+            : `Series #${seriesId}`;
+
+        grouped.set(key, {
+          externalId: key,
+          mediaType: 'season',
+          title: `${seriesTitle} - Season ${String(seasonNum).padStart(2, '0')}`,
+          sortDate: airMs,
+          rawId: null,
+          parentId: String(seriesId),
+          seasonNumber: seasonNum,
+        });
+      }
+      return Array.from(grouped.values());
+    }
+
+    const items: MediaItem[] = [];
+    for (const ep of records) {
+      const epId = ep.id;
+      if (typeof epId !== 'number') continue;
+      const series =
+        ep.series && typeof ep.series === 'object'
+          ? (ep.series as Record<string, unknown>)
+          : {};
+      const seriesTitle =
+        typeof series.title === 'string' && series.title.trim()
+          ? series.title.trim()
+          : `Series #${String(ep.seriesId ?? '?')}`;
+      const seasonNum = typeof ep.seasonNumber === 'number' ? ep.seasonNumber : 0;
+      const epNum = typeof ep.episodeNumber === 'number' ? ep.episodeNumber : 0;
+      const epTitle = typeof ep.title === 'string' ? ep.title.trim() : '';
+
+      const code = `S${String(seasonNum).padStart(2, '0')}E${String(epNum).padStart(2, '0')}`;
+      const label = epTitle ? `${seriesTitle} - ${code} - ${epTitle}` : `${seriesTitle} - ${code}`;
+
+      items.push({
+        externalId: String(epId),
+        mediaType: 'episode',
+        title: label,
+        sortDate: parseIsoTimestamp(ep.airDateUtc ?? ep.airDate),
+        rawId: epId,
+        parentId: typeof ep.seriesId === 'number' ? String(ep.seriesId) : null,
+        seasonNumber: seasonNum,
+      });
+    }
+    return items;
+  }
+
+  private wantedParams(monitoredOnly: boolean): Record<string, string> {
+    const params: Record<string, string> = { includeSeries: 'true' };
+    if (monitoredOnly) params.monitored = 'true';
+    return params;
+  }
+
+  async getMissing(options: WantedQueryOptions): Promise<MediaItem[]> {
+    return this.collectPaginatedWanted(
+      '/wanted/missing',
+      options,
+      (records) => this.parseRecords(records),
+      this.wantedParams(options.monitoredOnly),
+    );
+  }
+
+  async getCutoffUnmet(options: WantedQueryOptions): Promise<MediaItem[]> {
+    return this.collectPaginatedWanted(
+      '/wanted/cutoff',
+      options,
+      (records) => this.parseRecords(records),
+      this.wantedParams(options.monitoredOnly),
+    );
+  }
+
+  async triggerSearch(item: MediaItem): Promise<CommandResult> {
+    if (item.mediaType === 'season') {
+      if (!item.parentId || item.seasonNumber === null) {
+        throw new ArrApiError(
+          `Cannot trigger SeasonSearch without seriesId/seasonNumber for ${item.title}`,
+          null,
+          '/command',
+        );
+      }
+      return this.postCommand({
+        name: 'SeasonSearch',
+        seriesId: Number(item.parentId),
+        seasonNumber: item.seasonNumber,
+      });
+    }
+    if (item.rawId === null) {
+      throw new ArrApiError(
+        `Cannot trigger EpisodeSearch without episode ID for ${item.title}`,
+        null,
+        '/command',
+      );
+    }
+    return this.postCommand({ name: 'EpisodeSearch', episodeIds: [item.rawId] });
+  }
+}
+
+export class LidarrClient extends BaseArrClient {
+  readonly appType: AppType = 'lidarr';
+  readonly defaultApiVersion: ApiVersion = 'v1';
+  readonly defaultSortKey = 'releaseDate';
+
+  constructor(config: BaseClientConfig) {
+    super(config, 'v1');
+  }
+
+  private parseAlbums(records: Record<string, unknown>[]): MediaItem[] {
+    const items: MediaItem[] = [];
+    for (const album of records) {
+      const albumId = album.id;
+      if (typeof albumId !== 'number') continue;
+      const artist =
+        album.artist && typeof album.artist === 'object'
+          ? (album.artist as Record<string, unknown>)
+          : {};
+      const artistName = typeof artist.artistName === 'string' ? artist.artistName.trim() : '';
+      const albumTitle =
+        typeof album.title === 'string' && album.title.trim()
+          ? album.title.trim()
+          : `Album #${albumId}`;
+      items.push({
+        externalId: String(albumId),
+        mediaType: 'album',
+        title: artistName ? `${artistName} - ${albumTitle}` : albumTitle,
+        sortDate: parseIsoTimestamp(album.releaseDate),
+        rawId: albumId,
+        parentId: typeof album.artistId === 'number' ? String(album.artistId) : null,
+        seasonNumber: null,
+      });
+    }
+    return items;
+  }
+
+  private wantedParams(monitoredOnly: boolean): Record<string, string> {
+    const params: Record<string, string> = { includeArtist: 'true' };
+    if (monitoredOnly) params.monitored = 'true';
+    return params;
+  }
+
+  async getMissing(options: WantedQueryOptions): Promise<MediaItem[]> {
+    return this.collectPaginatedWanted(
+      '/wanted/missing',
+      options,
+      (records) => this.parseAlbums(records),
+      this.wantedParams(options.monitoredOnly),
+    );
+  }
+
+  async getCutoffUnmet(options: WantedQueryOptions): Promise<MediaItem[]> {
+    return this.collectPaginatedWanted(
+      '/wanted/cutoff',
+      options,
+      (records) => this.parseAlbums(records),
+      this.wantedParams(options.monitoredOnly),
+    );
+  }
+
+  async triggerSearch(item: MediaItem): Promise<CommandResult> {
+    if (item.rawId === null) {
+      throw new ArrApiError(
+        `Cannot trigger AlbumSearch without album ID for ${item.title}`,
+        null,
+        '/command',
+      );
+    }
+    return this.postCommand({ name: 'AlbumSearch', albumIds: [item.rawId] });
+  }
+}
+
+export class ReadarrClient extends BaseArrClient {
+  readonly appType: AppType = 'readarr';
+  readonly defaultApiVersion: ApiVersion = 'v1';
+  readonly defaultSortKey = 'releaseDate';
+
+  constructor(config: BaseClientConfig) {
+    super(config, 'v1');
+  }
+
+  private parseBooks(records: Record<string, unknown>[]): MediaItem[] {
+    const items: MediaItem[] = [];
+    for (const book of records) {
+      const bookId = book.id;
+      if (typeof bookId !== 'number') continue;
+      const author =
+        book.author && typeof book.author === 'object'
+          ? (book.author as Record<string, unknown>)
+          : {};
+      const authorName =
+        typeof author.authorName === 'string' && author.authorName.trim()
+          ? author.authorName.trim()
+          : typeof book.authorTitle === 'string'
+            ? book.authorTitle.trim()
+            : '';
+      const bookTitle =
+        typeof book.title === 'string' && book.title.trim()
+          ? book.title.trim()
+          : `Book #${bookId}`;
+      const title =
+        authorName && !authorName.toLowerCase().endsWith(bookTitle.toLowerCase())
+          ? `${authorName} - ${bookTitle}`
+          : bookTitle;
+
+      items.push({
+        externalId: String(bookId),
+        mediaType: 'book',
+        title,
+        sortDate: parseIsoTimestamp(book.releaseDate),
+        rawId: bookId,
+        parentId: typeof book.authorId === 'number' ? String(book.authorId) : null,
+        seasonNumber: null,
+      });
+    }
+    return items;
+  }
+
+  private wantedParams(monitoredOnly: boolean): Record<string, string> {
+    const params: Record<string, string> = { includeAuthor: 'true' };
+    if (monitoredOnly) params.monitored = 'true';
+    return params;
+  }
+
+  async getMissing(options: WantedQueryOptions): Promise<MediaItem[]> {
+    return this.collectPaginatedWanted(
+      '/wanted/missing',
+      options,
+      (records) => this.parseBooks(records),
+      this.wantedParams(options.monitoredOnly),
+    );
+  }
+
+  async getCutoffUnmet(options: WantedQueryOptions): Promise<MediaItem[]> {
+    return this.collectPaginatedWanted(
+      '/wanted/cutoff',
+      options,
+      (records) => this.parseBooks(records),
+      this.wantedParams(options.monitoredOnly),
+    );
+  }
+
+  async triggerSearch(item: MediaItem): Promise<CommandResult> {
+    if (item.rawId === null) {
+      throw new ArrApiError(
+        `Cannot trigger BookSearch without book ID for ${item.title}`,
+        null,
+        '/command',
+      );
+    }
+    return this.postCommand({ name: 'BookSearch', bookIds: [item.rawId] });
+  }
+}
+
+export class WhisparrClient extends RadarrClient {
+  override readonly appType: AppType = 'whisparr';
+  override readonly defaultApiVersion: ApiVersion = 'v3';
+  override readonly defaultSortKey = 'airDateUtc';
+  protected override readonly itemMediaType: MediaType = 'scene';
+  private readonly whisparrMode: WhisparrMode;
+
+  constructor(config: BaseClientConfig & { whisparrMode?: WhisparrMode }) {
+    super(config);
+    this.whisparrMode = config.whisparrMode ?? 'v3';
+  }
+
+  private parseV2Episodes(records: Record<string, unknown>[]): MediaItem[] {
+    const items: MediaItem[] = [];
+    for (const ep of records) {
+      const epId = ep.id;
+      if (typeof epId !== 'number') continue;
+      const series =
+        ep.series && typeof ep.series === 'object'
+          ? (ep.series as Record<string, unknown>)
+          : {};
+      const studio = typeof series.title === 'string' ? series.title.trim() : '';
+      const epTitle =
+        typeof ep.title === 'string' && ep.title.trim()
+          ? ep.title.trim()
+          : `Scene #${epId}`;
+      items.push({
+        externalId: String(epId),
+        mediaType: 'episode',
+        title: studio ? `${studio} - ${epTitle}` : epTitle,
+        sortDate: parseIsoTimestamp(ep.airDateUtc ?? ep.airDate),
+        rawId: epId,
+        parentId: typeof ep.seriesId === 'number' ? String(ep.seriesId) : null,
+        seasonNumber: null,
+      });
+    }
+    return items;
+  }
+
+  override async getMissing(options: WantedQueryOptions): Promise<MediaItem[]> {
+    if (this.whisparrMode === 'v2') {
+      const params: Record<string, string> = { includeSeries: 'true' };
+      if (options.monitoredOnly) params.monitored = 'true';
+      return this.collectPaginatedWanted(
+        '/wanted/missing',
+        options,
+        (records) => this.parseV2Episodes(records),
+        params,
+      );
+    }
+    return super.getMissing(options);
+  }
+
+  override async getCutoffUnmet(options: WantedQueryOptions): Promise<MediaItem[]> {
+    if (this.whisparrMode === 'v2') {
+      const params: Record<string, string> = { includeSeries: 'true' };
+      if (options.monitoredOnly) params.monitored = 'true';
+      return this.collectPaginatedWanted(
+        '/wanted/cutoff',
+        options,
+        (records) => this.parseV2Episodes(records),
+        params,
+      );
+    }
+    return super.getCutoffUnmet(options);
+  }
+
+  override async triggerSearch(item: MediaItem): Promise<CommandResult> {
+    if (this.whisparrMode === 'v2') {
+      if (item.rawId === null) {
+        throw new ArrApiError(
+          `Cannot trigger EpisodeSearch without ID for ${item.title}`,
+          null,
+          '/command',
+        );
+      }
+      return this.postCommand({ name: 'EpisodeSearch', episodeIds: [item.rawId] });
+    }
+    return super.triggerSearch(item);
+  }
+}
+
+export function createArrClient(
+  instance: Pick<
+    InstanceRecord,
+    | 'id'
+    | 'app_type'
+    | 'base_url'
+    | 'api_key'
+    | 'api_version'
+    | 'sonarr_search_mode'
+    | 'whisparr_mode'
+  >,
+  timeoutSeconds: number,
+  logger?: AppLogger,
+): BaseArrClient {
+  const common: BaseClientConfig = {
+    baseUrl: instance.base_url,
+    apiKey: instance.api_key,
+    apiVersion: instance.api_version,
+    timeoutSeconds,
+    instanceId: instance.id || null,
+    logger,
+  };
+
+  switch (instance.app_type) {
+    case 'radarr':
+      return new RadarrClient(common);
+    case 'sonarr':
+      return new SonarrClient({
+        ...common,
+        searchMode: instance.sonarr_search_mode,
+      });
+    case 'lidarr':
+      return new LidarrClient(common);
+    case 'readarr':
+      return new ReadarrClient(common);
+    case 'whisparr':
+      return new WhisparrClient({
+        ...common,
+        whisparrMode: instance.whisparr_mode,
+      });
+  }
+}

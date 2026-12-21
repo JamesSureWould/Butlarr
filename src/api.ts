@@ -1,0 +1,152 @@
+import type {
+  AppSettings,
+  DashboardData,
+  Instance,
+  InstanceFormPayload,
+  LogEntry,
+  LogLevel,
+  PassType,
+  RunInstanceResponse,
+  SearchHistoryEntry,
+  TestConnectionResponse,
+} from './types';
+
+async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(path, {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      ...(init?.headers ?? {}),
+    },
+  });
+
+  const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!response.ok) {
+    const msg =
+      typeof data.error === 'string'
+        ? data.error
+        : `Request failed with HTTP ${response.status}`;
+    throw new Error(msg);
+  }
+  return data as T;
+}
+
+export const api = {
+  getDashboard: () => apiRequest<DashboardData>('/api/dashboard'),
+
+  updateSettings: (
+    patch: Partial<
+      Pick<
+        AppSettings,
+        'global_dry_run' | 'global_hourly_cap' | 'request_timeout_seconds'
+      >
+    >,
+  ) =>
+    apiRequest<AppSettings>('/api/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  getInstances: () => apiRequest<{ instances: Instance[] }>('/api/instances'),
+
+  createInstance: (payload: InstanceFormPayload) =>
+    apiRequest<{ instance: Instance }>('/api/instances', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateInstance: (id: number, payload: Partial<InstanceFormPayload>) =>
+    apiRequest<{ instance: Instance }>(`/api/instances/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteInstance: (id: number) =>
+    apiRequest<{ deleted: boolean; id: number }>(`/api/instances/${id}`, {
+      method: 'DELETE',
+    }),
+
+  testUnsavedInstance: (
+    payload: Pick<
+      InstanceFormPayload,
+      | 'app_type'
+      | 'base_url'
+      | 'api_key'
+      | 'api_version'
+      | 'sonarr_search_mode'
+      | 'whisparr_mode'
+    > & { editing_id?: number | null },
+  ) =>
+    apiRequest<TestConnectionResponse>('/api/instances/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  testSavedInstance: (id: number) =>
+    apiRequest<TestConnectionResponse>(`/api/instances/${id}/test`, {
+      method: 'POST',
+    }),
+
+  toggleInstance: (id: number) =>
+    apiRequest<{ instance: Instance }>(`/api/instances/${id}/toggle`, {
+      method: 'POST',
+    }),
+
+  toggleInstanceDryRun: (id: number) =>
+    apiRequest<{ instance: Instance }>(`/api/instances/${id}/toggle-dry-run`, {
+      method: 'POST',
+    }),
+
+  runInstanceNow: (id: number) =>
+    apiRequest<RunInstanceResponse>(`/api/instances/${id}/run`, {
+      method: 'POST',
+    }),
+
+  dryRunInstanceNow: (id: number) =>
+    apiRequest<RunInstanceResponse>(`/api/instances/${id}/dry-run`, {
+      method: 'POST',
+    }),
+
+  getHistory: (params: {
+    instanceId?: string;
+    passType?: PassType | '';
+    q?: string;
+    includeDryRun?: boolean;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.instanceId) qs.set('instance_id', params.instanceId);
+    if (params.passType) qs.set('pass_type', params.passType);
+    if (params.q && params.q.trim()) qs.set('q', params.q.trim());
+    if (params.includeDryRun === false) qs.set('include_dry_run', '0');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiRequest<{ entries: SearchHistoryEntry[]; total: number }>(
+      `/api/history${suffix}`,
+    );
+  },
+
+  clearItemCooldown: (historyId: number) =>
+    apiRequest<{ cleared: boolean }>(`/api/history/${historyId}/clear-cooldown`, {
+      method: 'POST',
+    }),
+
+  clearInstanceCooldowns: (instanceId: number) =>
+    apiRequest<{ cleared_count: number; instance_name: string }>(
+      `/api/instances/${instanceId}/clear-cooldowns`,
+      { method: 'POST' },
+    ),
+
+  getLogs: (params: { level?: LogLevel | ''; instanceId?: string; q?: string }) => {
+    const qs = new URLSearchParams();
+    if (params.level) qs.set('level', params.level);
+    if (params.instanceId) qs.set('instance_id', params.instanceId);
+    if (params.q && params.q.trim()) qs.set('q', params.q.trim());
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiRequest<{ logs: LogEntry[] }>(`/api/logs${suffix}`);
+  },
+
+  clearLogs: () =>
+    apiRequest<{ deleted: number }>('/api/logs', {
+      method: 'DELETE',
+    }),
+};
