@@ -13,7 +13,7 @@ import { DashboardView } from './components/DashboardView';
 import { InstancesView } from './components/InstancesView';
 import { HistoryView } from './components/HistoryView';
 import { LogsView } from './components/LogsView';
-import type { DashboardData } from './types';
+import type { DashboardData, Instance } from './types';
 
 type TabId = 'dashboard' | 'instances' | 'history' | 'logs';
 
@@ -50,6 +50,7 @@ export default function App() {
   const [dashboardData, setDashboardData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [editingInstance, setEditingInstance] = useState<Instance | null>(null);
 
   const loadDashboard = useCallback(async () => {
     setError(null);
@@ -78,6 +79,20 @@ export default function App() {
     setActiveTab(tab);
     setMobileMenuOpen(false);
   };
+
+  const handleNavigateToAdd = () => {
+    setEditingInstance(null);
+    handleSelectTab('instances');
+  };
+
+  const handleEditInstance = (inst: Instance) => {
+    setEditingInstance(inst);
+    handleSelectTab('instances');
+  };
+
+  const handleClearInitialEdit = useCallback(() => {
+    setEditingInstance(null);
+  }, []);
 
   return (
     <div className="min-h-screen bg-[#090d14] text-slate-100 flex">
@@ -196,7 +211,7 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => handleSelectTab('instances')}
+            onClick={handleNavigateToAdd}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-sky-500 text-slate-950 text-xs sm:text-sm font-semibold hover:bg-sky-400 transition-colors whitespace-nowrap shrink-0"
           >
             <Plus className="w-4 h-4" />
@@ -214,7 +229,8 @@ export default function App() {
               error={error}
               onRefresh={loadDashboard}
               onUpdateData={setDashboardData}
-              onNavigateToAdd={() => handleSelectTab('instances')}
+              onNavigateToAdd={handleNavigateToAdd}
+              onEditInstance={handleEditInstance}
             />
           )}
 
@@ -223,6 +239,9 @@ export default function App() {
               instances={instances}
               loading={loading}
               onChanged={loadDashboard}
+              initialEditingInstance={editingInstance}
+              onClearInitialEdit={handleClearInitialEdit}
+              onBackToDashboard={() => handleSelectTab('dashboard')}
             />
           )}
 

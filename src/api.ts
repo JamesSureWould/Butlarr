@@ -76,6 +76,7 @@ export const api = {
       | 'api_version'
       | 'sonarr_search_mode'
       | 'whisparr_mode'
+      | 'search_target'
     > & { editing_id?: number | null },
   ) =>
     apiRequest<TestConnectionResponse>('/api/instances/test', {

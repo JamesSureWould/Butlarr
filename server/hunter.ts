@@ -10,18 +10,25 @@ import type {
   PassType,
 } from './types.ts';
 
-function expectedMediaType(instance: InstanceRecord): MediaType {
+function expectedMediaType(instance: InstanceRecord): MediaType | null {
   switch (instance.app_type) {
     case 'radarr':
       return 'movie';
     case 'sonarr':
-      return instance.sonarr_search_mode === 'season' ? 'season' : 'episode';
+      if (instance.search_target === 'series') return 'series';
+      if (instance.search_target === 'season' || instance.sonarr_search_mode === 'season') {
+        return 'season';
+      }
+      return 'episode';
     case 'lidarr':
-      return 'album';
+      return instance.search_target === 'artist' ? 'artist' : 'album';
     case 'readarr':
-      return 'book';
+      return instance.search_target === 'author' ? 'author' : 'book';
     case 'whisparr':
-      return instance.whisparr_mode === 'v2' ? 'episode' : 'scene';
+      if (instance.whisparr_mode === 'v2') return 'episode';
+      if (instance.search_target === 'movies') return 'movie';
+      if (instance.search_target === 'scenes') return 'scene';
+      return null; // Matches both movies and scenes
   }
 }
 
@@ -30,11 +37,12 @@ function plannedCommandName(instance: InstanceRecord, item: MediaItem): string {
     case 'radarr':
       return 'MoviesSearch';
     case 'sonarr':
+      if (item.mediaType === 'series') return 'SeriesSearch';
       return item.mediaType === 'season' ? 'SeasonSearch' : 'EpisodeSearch';
     case 'lidarr':
-      return 'AlbumSearch';
+      return item.mediaType === 'artist' ? 'ArtistSearch' : 'AlbumSearch';
     case 'readarr':
-      return 'BookSearch';
+      return item.mediaType === 'author' ? 'AuthorSearch' : 'BookSearch';
     case 'whisparr':
       return instance.whisparr_mode === 'v2' ? 'EpisodeSearch' : 'MoviesSearch';
   }

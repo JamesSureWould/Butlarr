@@ -2,11 +2,135 @@ export type AppType = 'radarr' | 'sonarr' | 'lidarr' | 'readarr' | 'whisparr';
 export type ApiVersion = 'v1' | 'v3' | 'v5';
 export type SonarrSearchMode = 'episode' | 'season';
 export type WhisparrMode = 'v2' | 'v3';
+export type SearchTarget =
+  | 'movie'
+  | 'episode'
+  | 'season'
+  | 'series'
+  | 'album'
+  | 'songs'
+  | 'artist'
+  | 'book'
+  | 'author'
+  | 'both'
+  | 'scenes'
+  | 'movies';
 export type SelectionStrategy = 'random' | 'newest_first' | 'oldest_first';
 export type PassType = 'missing' | 'cutoff';
-export type MediaType = 'movie' | 'episode' | 'season' | 'album' | 'book' | 'scene';
+export type MediaType =
+  | 'movie'
+  | 'episode'
+  | 'season'
+  | 'series'
+  | 'album'
+  | 'artist'
+  | 'book'
+  | 'author'
+  | 'scene';
 export type SearchStatus = 'triggered' | 'dry_run' | 'failed';
 export type LogLevel = 'DEBUG' | 'INFO' | 'WARNING' | 'ERROR';
+
+export interface SearchTargetOption {
+  value: SearchTarget;
+  label: string;
+  shortLabel: string;
+  hint: string;
+}
+
+export const SEARCH_TARGET_OPTIONS_BY_APP: Record<AppType, SearchTargetOption[]> = {
+  radarr: [
+    {
+      value: 'movie',
+      label: 'Movies (MoviesSearch)',
+      shortLabel: 'Movies',
+      hint: 'Searches for individual missing or cutoff-unmet movies.',
+    },
+  ],
+  sonarr: [
+    {
+      value: 'episode',
+      label: 'Episodes (EpisodeSearch)',
+      shortLabel: 'Episodes',
+      hint: 'Triggers a targeted search for each individual missing or cutoff episode.',
+    },
+    {
+      value: 'season',
+      label: 'Seasons (SeasonSearch)',
+      shortLabel: 'Seasons',
+      hint: 'Deduplicates episodes by season and searches for full season packs.',
+    },
+    {
+      value: 'series',
+      label: 'Whole Series (SeriesSearch)',
+      shortLabel: 'Series',
+      hint: 'Deduplicates by show and triggers a full SeriesSearch per series.',
+    },
+  ],
+  lidarr: [
+    {
+      value: 'album',
+      label: 'Missing Albums (AlbumSearch)',
+      shortLabel: 'Albums',
+      hint: 'Searches for any wanted album that is missing tracks or below cutoff.',
+    },
+    {
+      value: 'songs',
+      label: 'Missing Songs / Partial Albums',
+      shortLabel: 'Missing songs',
+      hint: 'Targets albums that already have some tracks downloaded but are still missing individual songs, then triggers AlbumSearch to fill gaps.',
+    },
+    {
+      value: 'artist',
+      label: 'Whole Artists (ArtistSearch)',
+      shortLabel: 'Artists',
+      hint: 'Deduplicates wanted albums by artist and runs a full ArtistSearch.',
+    },
+  ],
+  readarr: [
+    {
+      value: 'book',
+      label: 'Books (BookSearch)',
+      shortLabel: 'Books',
+      hint: 'Searches for individual missing or cutoff-unmet books.',
+    },
+    {
+      value: 'author',
+      label: 'Whole Authors (AuthorSearch)',
+      shortLabel: 'Authors',
+      hint: 'Deduplicates wanted books by author and runs an AuthorSearch.',
+    },
+  ],
+  whisparr: [
+    {
+      value: 'both',
+      label: 'Movies & Scenes (Both)',
+      shortLabel: 'Movies & scenes',
+      hint: 'Searches all missing or cutoff-unmet movies and scenes in your Whisparr library.',
+    },
+    {
+      value: 'scenes',
+      label: 'Scenes only',
+      shortLabel: 'Scenes only',
+      hint: 'Filters wanted items to scenes only (skips full-length movies).',
+    },
+    {
+      value: 'movies',
+      label: 'Movies only',
+      shortLabel: 'Movies only',
+      hint: 'Filters wanted items to full-length movies only (skips scenes).',
+    },
+  ],
+};
+
+export function defaultSearchTargetForApp(appType: AppType): SearchTarget {
+  return SEARCH_TARGET_OPTIONS_BY_APP[appType][0].value;
+}
+
+export function formatSearchTargetLabel(appType: AppType, target: SearchTarget): string {
+  const options = SEARCH_TARGET_OPTIONS_BY_APP[appType] ?? [];
+  const found = options.find((opt) => opt.value === target);
+  return found ? found.shortLabel : target;
+}
 
 export interface AppSettings {
   global_dry_run: boolean;
@@ -27,6 +151,7 @@ export interface Instance {
   dry_run: boolean;
   sonarr_search_mode: SonarrSearchMode;
   whisparr_mode: WhisparrMode;
+  search_target: SearchTarget;
   selection_strategy: SelectionStrategy;
   interval_minutes: number;
   missing_batch_size: number;
@@ -57,6 +182,7 @@ export interface InstanceFormPayload {
   dry_run: boolean;
   sonarr_search_mode: SonarrSearchMode;
   whisparr_mode: WhisparrMode;
+  search_target: SearchTarget;
   selection_strategy: SelectionStrategy;
   interval_minutes: number;
   missing_batch_size: number;

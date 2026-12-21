@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Play,
   Pause,
@@ -6,9 +6,17 @@ import {
   RefreshCw,
   Plus,
   AlertTriangle,
+  Pencil,
+  Clock,
 } from 'lucide-react';
 import { api } from '../api';
-import type { DashboardData, Instance } from '../types';
+import { InfoTip } from './InfoTip';
+import {
+  defaultSearchTargetForApp,
+  formatSearchTargetLabel,
+  type DashboardData,
+  type Instance,
+} from '../types';
 
 interface DashboardViewProps {
   data: DashboardData | null;
@@ -17,6 +25,7 @@ interface DashboardViewProps {
   onRefresh: () => Promise<void>;
   onUpdateData: (updater: (prev: DashboardData | null) => DashboardData | null) => void;
   onNavigateToAdd: () => void;
+  onEditInstance: (inst: Instance) => void;
 }
 
 function formatTimestamp(iso: string | null): string {
@@ -30,6 +39,54 @@ function formatTimestamp(iso: string | null): string {
     minute: '2-digit',
     second: '2-digit',
   });
+}
+
+function formatTimeOnly(iso: string | null): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleTimeString(undefined, {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+function formatCountdown(
+  nextRunAt: string | null,
+  nowMs: number,
+  isRunning: boolean,
+): { text: string; isDue: boolean } {
+  if (isRunning) {
+    return { text: 'Running now...', isDue: false };
+  }
+  if (!nextRunAt) {
+    return { text: 'Scheduling...', isDue: false };
+  }
+  const targetMs = Date.parse(nextRunAt);
+  if (Number.isNaN(targetMs)) {
+    return { text: '—', isDue: false };
+  }
+  const diffSec = Math.ceil((targetMs - nowMs) / 1000);
+  if (diffSec <= 0) {
+    return { text: 'Due now...', isDue: true };
+  }
+  const days = Math.floor(diffSec / 86400);
+  const hours = Math.floor((diffSec % 86400) / 3600);
+  const minutes = Math.floor((diffSec % 3600) / 60);
+  const seconds = diffSec % 60;
+
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  if (days > 0) {
+    return { text: `${days}d ${pad2(hours)}h ${pad2(minutes)}m`, isDue: false };
+  }
+  if (hours > 0) {
+    return { text: `${hours}h ${pad2(minutes)}m ${pad2(seconds)}s`, isDue: false };
+  }
+  if (minutes > 0) {
+    return { text: `${minutes}m ${pad2(seconds)}s`, isDue: false };
+  }
+  return { text: `${seconds}s`, isDue: false };
 }
 
 function formatStatusLabel(status: string | null): { text: string; className: string } {
@@ -58,6 +115,7 @@ export function DashboardView({
   onRefresh,
   onUpdateData,
   onNavigateToAdd,
+  onEditInstance,
 }: DashboardViewProps) {
   const [busyIds, setBusyIds] = useState<Record<number, string>>({});
   const [cardNotice, setCardNotice] = useState<Record<number, { ok: boolean; text: string }>>({});
@@ -65,9 +123,36 @@ export function DashboardView({
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
   const [hourlyCapDraft, setHourlyCapDraft] = useState<string | null>(null);
   const [timeoutDraft, setTimeoutDraft] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const lastDueRefreshRef = useRef(0);
 
   const settings = data?.settings;
   const instances = data?.instances ?? [];
+  const hasEnabledInstance = instances.some((inst) => inst.enabled);
+
+  // Live 1-second tick for countdown timers
+  useEffect(() => {
+    if (!hasEnabledInstance) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [hasEnabledInstance]);
+
+  // Refresh dashboard promptly when a scheduled timer crosses zero
+  useEffect(() => {
+    if (!hasEnabledInstance) return;
+    const anyDue = instances.some((inst) => {
+      if (!inst.enabled || inst.is_running || !inst.next_run_at) return false;
+      const target = Date.parse(inst.next_run_at);
+      return !Number.isNaN(target) && target <= nowMs - 1500;
+    });
+    if (anyDue && nowMs - lastDueRefreshRef.current > 6000) {
+      lastDueRefreshRef.current = nowMs;
+      void onRefresh();
+    }
+  }, [hasEnabledInstance, instances, nowMs, onRefresh]);
 
   const effectiveHourlyCap =
     hourlyCapDraft ?? String(settings?.global_hourly_cap ?? 60);
@@ -255,8 +340,12 @@ export function DashboardView({
         </div>
 
         <div className="rounded-lg bg-[#111722] border border-[#1f293b] p-5 flex flex-col justify-between">
-          <div className="text-xs font-medium text-slate-400">
-            Global searches in last 60 minutes
+          <div className="inline-flex items-center gap-1 text-xs font-medium text-slate-400">
+            <span>Global searches in last 60 minutes</span>
+            <InfoTip
+              label="Global searches in last 60 minutes"
+              text="Total live search commands sent across all your *arr instances over the past 60 minutes, compared against your global hourly safety cap."
+            />
           </div>
           <div className="mt-2 flex items-baseline justify-between gap-4">
             <div className="text-2xl font-semibold font-mono tabular-nums text-slate-100">
@@ -285,36 +374,38 @@ export function DashboardView({
           onSubmit={(e) => void handleSaveGlobalCaps(e)}
           className="rounded-lg bg-[#111722] border border-[#1f293b] p-5 flex flex-col justify-between gap-2"
         >
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-slate-400">
-              Global hourly cap &amp; HTTP timeout
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-400">
+              <span>Global cap &amp; HTTP timeout</span>
+              <InfoTip
+                label="Global cap and HTTP timeout"
+                text="Left box: max total searches per hour across all instances combined (0 = unlimited). Right box: how many seconds to wait for an *arr server response before timing out."
+              />
             </span>
             {settingsNotice && (
               <span className="text-xs text-sky-400">{settingsNotice}</span>
             )}
           </div>
-          <div className="flex items-center gap-2">
-            <label className="flex-1">
-              <span className="sr-only">Global hourly cap</span>
+          <div className="flex items-end gap-2">
+            <label className="flex-1 space-y-1">
+              <span className="block text-[11px] text-slate-500">Max / hr</span>
               <input
                 type="number"
                 min={0}
                 max={10000}
                 value={effectiveHourlyCap}
                 onChange={(e) => setHourlyCapDraft(e.target.value)}
-                title="Global hourly cap (0 = unlimited)"
                 className="w-full rounded-md bg-[#0b1019] border border-[#28354d] px-2.5 py-1.5 text-sm font-mono tabular-nums text-slate-100 focus:outline-none focus:border-sky-400"
               />
             </label>
-            <label className="w-24">
-              <span className="sr-only">Timeout seconds</span>
+            <label className="w-24 space-y-1">
+              <span className="block text-[11px] text-slate-500">Timeout (s)</span>
               <input
                 type="number"
                 min={5}
                 max={300}
                 value={effectiveTimeout}
                 onChange={(e) => setTimeoutDraft(e.target.value)}
-                title="HTTP request timeout in seconds"
                 className="w-full rounded-md bg-[#0b1019] border border-[#28354d] px-2.5 py-1.5 text-sm font-mono tabular-nums text-slate-100 focus:outline-none focus:border-sky-400"
               />
             </label>
@@ -354,6 +445,14 @@ export function DashboardView({
             const isBusy = Boolean(busyAction) || inst.is_running;
             const statusInfo = formatStatusLabel(inst.last_run_status);
             const notice = cardNotice[inst.id];
+            const targetLabel = formatSearchTargetLabel(
+              inst.app_type,
+              inst.search_target ?? defaultSearchTargetForApp(inst.app_type),
+            );
+            const countdown = inst.enabled
+              ? formatCountdown(inst.next_run_at, nowMs, isBusy)
+              : null;
+            const nextClock = inst.enabled ? formatTimeOnly(inst.next_run_at) : '';
 
             return (
               <article
@@ -375,12 +474,8 @@ export function DashboardView({
                           <span>v{inst.detected_version}</span>
                         </>
                       )}
-                      {inst.app_type === 'sonarr' && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span>{inst.sonarr_search_mode}</span>
-                        </>
-                      )}
+                      <span aria-hidden="true">·</span>
+                      <span className="text-slate-300">{targetLabel}</span>
                       {inst.app_type === 'whisparr' && (
                         <>
                           <span aria-hidden="true">·</span>
@@ -403,35 +498,74 @@ export function DashboardView({
                 {/* Hairline Metrics Row */}
                 <div className="grid grid-cols-3 gap-4 py-3 border-y border-[#1f293b]">
                   <div>
-                    <div className="text-xs text-slate-400">Queue gate</div>
+                    <div className="inline-flex items-center gap-1 text-xs text-slate-400">
+                      <span>Queue gate</span>
+                      <InfoTip
+                        label="Queue gate"
+                        text="Active download queue items / max allowed. If the queue reaches the limit, Butlarr skips searching until downloads clear."
+                      />
+                    </div>
                     <div className="mt-1 text-sm font-mono tabular-nums font-medium text-slate-100">
                       {inst.last_queue_count !== null ? inst.last_queue_count : '—'} /{' '}
                       {inst.max_queue_size}
                     </div>
                   </div>
                   <div>
-                    <div className="text-xs text-slate-400">Searches (1h)</div>
+                    <div className="inline-flex items-center gap-1 text-xs text-slate-400">
+                      <span>Searches (1h)</span>
+                      <InfoTip
+                        label="Searches in last hour"
+                        text="Live searches triggered for this instance in the last 60 minutes out of its per-instance hourly cap."
+                      />
+                    </div>
                     <div className="mt-1 text-sm font-mono tabular-nums font-medium text-slate-100">
                       {inst.searches_last_hour} /{' '}
                       {inst.hourly_search_cap > 0 ? inst.hourly_search_cap : '∞'}
                     </div>
                   </div>
                   <div>
-                    <div className="text-xs text-slate-400">Batch · Cooldown</div>
+                    <div className="inline-flex items-center gap-1 text-xs text-slate-400">
+                      <span>Batch · Cooldown</span>
+                      <InfoTip
+                        label="Batch and cooldown"
+                        text="Items searched per cycle for missing (m) and cutoff upgrades (c), followed by the cooldown wait in days (d) before re-searching the same item."
+                      />
+                    </div>
                     <div className="mt-1 text-sm font-mono tabular-nums font-medium text-slate-100">
                       {inst.missing_batch_size}m/{inst.cutoff_batch_size}c · {inst.cooldown_days}d
                     </div>
                   </div>
                 </div>
 
-                {/* Schedule & Last Run */}
+                {/* Schedule Countdown & Last Run */}
                 <div className="space-y-1.5 text-xs">
-                  <div className="flex items-center justify-between gap-2 text-slate-400">
-                    <span>
-                      Next scheduled run:{' '}
-                      <span className="font-mono tabular-nums text-slate-200">
-                        {inst.enabled ? formatTimestamp(inst.next_run_at) : 'Paused'}
-                      </span>
+                  <div className="flex items-center justify-between gap-2 text-slate-400 flex-wrap">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Clock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                      {inst.enabled && countdown ? (
+                        <>
+                          <span>Next run in</span>
+                          <span
+                            className={`font-mono tabular-nums font-medium ${
+                              countdown.isDue || isBusy ? 'text-amber-300' : 'text-sky-400'
+                            }`}
+                          >
+                            {countdown.text}
+                          </span>
+                          {nextClock && !isBusy && !countdown.isDue && (
+                            <span className="font-mono tabular-nums text-slate-500">
+                              ({nextClock})
+                            </span>
+                          )}
+                        </>
+                      ) : (
+                        <span>
+                          Schedule:{' '}
+                          <span className="font-mono tabular-nums text-slate-300">
+                            Paused (every {inst.interval_minutes}m)
+                          </span>
+                        </span>
+                      )}
                     </span>
                     <span className={`font-medium ${statusInfo.className}`}>
                       {statusInfo.text}
@@ -502,6 +636,15 @@ export function DashboardView({
                   >
                     <FlaskConical className="w-3.5 h-3.5" />
                     {busyAction === 'dry_run' ? 'Testing...' : 'Dry Run'}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => onEditInstance(inst)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#172030] border border-[#2b3952] text-slate-200 text-xs font-medium hover:bg-[#1e2a3f] transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    Edit
                   </button>
 
                   <button

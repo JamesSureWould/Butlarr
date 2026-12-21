@@ -1,21 +1,29 @@
-import { useState, type FormEvent } from 'react';
-import { Plug, Trash2, Pencil, Check, X } from 'lucide-react';
+import { useEffect, useState, type FormEvent } from 'react';
+import { Plug, Trash2, Pencil, Check, X, ArrowLeft } from 'lucide-react';
 import { api } from '../api';
-import type {
-  ApiVersion,
-  AppType,
-  Instance,
-  InstanceFormPayload,
-  SelectionStrategy,
-  SonarrSearchMode,
-  TestConnectionResponse,
-  WhisparrMode,
+import { InfoTip } from './InfoTip';
+import {
+  SEARCH_TARGET_OPTIONS_BY_APP,
+  defaultSearchTargetForApp,
+  formatSearchTargetLabel,
+  type ApiVersion,
+  type AppType,
+  type Instance,
+  type InstanceFormPayload,
+  type SearchTarget,
+  type SelectionStrategy,
+  type SonarrSearchMode,
+  type TestConnectionResponse,
+  type WhisparrMode,
 } from '../types';
 
 interface InstancesViewProps {
   instances: Instance[];
   loading: boolean;
   onChanged: () => Promise<void>;
+  initialEditingInstance: Instance | null;
+  onClearInitialEdit: () => void;
+  onBackToDashboard: () => void;
 }
 
 const DEFAULT_FORM: InstanceFormPayload = {
@@ -27,6 +35,7 @@ const DEFAULT_FORM: InstanceFormPayload = {
   dry_run: false,
   sonarr_search_mode: 'episode',
   whisparr_mode: 'v3',
+  search_target: 'movie',
   selection_strategy: 'random',
   interval_minutes: 30,
   missing_batch_size: 2,
@@ -43,8 +52,39 @@ function defaultVersionForApp(appType: AppType): ApiVersion {
   return 'v3';
 }
 
-export function InstancesView({ instances, loading, onChanged }: InstancesViewProps) {
+function buildFormFromInstance(inst: Instance): InstanceFormPayload {
+  return {
+    name: inst.name,
+    app_type: inst.app_type,
+    base_url: inst.base_url,
+    api_key: '',
+    api_version: inst.api_version,
+    dry_run: inst.dry_run,
+    sonarr_search_mode: inst.sonarr_search_mode,
+    whisparr_mode: inst.whisparr_mode,
+    search_target: inst.search_target ?? defaultSearchTargetForApp(inst.app_type),
+    selection_strategy: inst.selection_strategy,
+    interval_minutes: inst.interval_minutes,
+    missing_batch_size: inst.missing_batch_size,
+    cutoff_batch_size: inst.cutoff_batch_size,
+    cooldown_days: inst.cooldown_days,
+    max_queue_size: inst.max_queue_size,
+    hourly_search_cap: inst.hourly_search_cap,
+    monitored_only: inst.monitored_only,
+    skip_unreleased: inst.skip_unreleased,
+  };
+}
+
+export function InstancesView({
+  instances,
+  loading,
+  onChanged,
+  initialEditingInstance,
+  onClearInitialEdit,
+  onBackToDashboard,
+}: InstancesViewProps) {
   const [editing, setEditing] = useState<Instance | null>(null);
+  const [openedFromDashboard, setOpenedFromDashboard] = useState(false);
   const [form, setForm] = useState<InstanceFormPayload>(DEFAULT_FORM);
   const [submitting, setSubmitting] = useState(false);
   const [testingForm, setTestingForm] = useState(false);
@@ -58,7 +98,24 @@ export function InstancesView({ instances, loading, onChanged }: InstancesViewPr
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [deletingId, setDeletingId] = useState<number | null>(null);
 
+  useEffect(() => {
+    if (!initialEditingInstance) return;
+    setEditing(initialEditingInstance);
+    setOpenedFromDashboard(true);
+    setForm(buildFormFromInstance(initialEditingInstance));
+    setFormError(null);
+    setFormSuccess(null);
+    setTestResult(null);
+    onClearInitialEdit();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, [initialEditingInstance, onClearInitialEdit]);
+
+  const targetOptions = SEARCH_TARGET_OPTIONS_BY_APP[form.app_type];
+  const selectedTargetOption =
+    targetOptions.find((opt) => opt.value === form.search_target) ?? targetOptions[0];
+
   const handleAppTypeChange = (nextType: AppType) => {
+    const nextTarget = defaultSearchTargetForApp(nextType);
     setForm((prev) => ({
       ...prev,
       app_type: nextType,
@@ -66,30 +123,27 @@ export function InstancesView({ instances, loading, onChanged }: InstancesViewPr
         nextType === 'sonarr' && prev.api_version === 'v5'
           ? 'v5'
           : defaultVersionForApp(nextType),
+      search_target: nextTarget,
+      sonarr_search_mode:
+        nextType === 'sonarr' && nextTarget === 'season' ? 'season' : 'episode',
+    }));
+  };
+
+  const handleSearchTargetChange = (nextTarget: SearchTarget) => {
+    setForm((prev) => ({
+      ...prev,
+      search_target: nextTarget,
+      sonarr_search_mode:
+        prev.app_type === 'sonarr' && (nextTarget === 'episode' || nextTarget === 'season')
+          ? (nextTarget as SonarrSearchMode)
+          : prev.sonarr_search_mode,
     }));
   };
 
   const startEdit = (inst: Instance) => {
     setEditing(inst);
-    setForm({
-      name: inst.name,
-      app_type: inst.app_type,
-      base_url: inst.base_url,
-      api_key: '',
-      api_version: inst.api_version,
-      dry_run: inst.dry_run,
-      sonarr_search_mode: inst.sonarr_search_mode,
-      whisparr_mode: inst.whisparr_mode,
-      selection_strategy: inst.selection_strategy,
-      interval_minutes: inst.interval_minutes,
-      missing_batch_size: inst.missing_batch_size,
-      cutoff_batch_size: inst.cutoff_batch_size,
-      cooldown_days: inst.cooldown_days,
-      max_queue_size: inst.max_queue_size,
-      hourly_search_cap: inst.hourly_search_cap,
-      monitored_only: inst.monitored_only,
-      skip_unreleased: inst.skip_unreleased,
-    });
+    setOpenedFromDashboard(false);
+    setForm(buildFormFromInstance(inst));
     setFormError(null);
     setFormSuccess(null);
     setTestResult(null);
@@ -98,6 +152,7 @@ export function InstancesView({ instances, loading, onChanged }: InstancesViewPr
 
   const resetForm = () => {
     setEditing(null);
+    setOpenedFromDashboard(false);
     setForm(DEFAULT_FORM);
     setFormError(null);
     setFormSuccess(null);
@@ -116,6 +171,7 @@ export function InstancesView({ instances, loading, onChanged }: InstancesViewPr
         api_version: form.api_version,
         sonarr_search_mode: form.sonarr_search_mode,
         whisparr_mode: form.whisparr_mode,
+        search_target: form.search_target,
         editing_id: editing?.id ?? null,
       });
       setTestResult(res);
@@ -200,24 +256,38 @@ export function InstancesView({ instances, loading, onChanged }: InstancesViewPr
     <div className="space-y-6">
       {/* Add / Edit Instance Form */}
       <section className="rounded-lg bg-[#111722] border border-[#1f293b] p-5">
-        <div className="flex items-center justify-between gap-4 mb-5">
+        <div className="flex items-start sm:items-center justify-between gap-4 mb-5 flex-wrap">
           <div>
             <h2 className="text-base font-semibold text-slate-100">
               {editing ? `Edit Instance — ${editing.name}` : 'Add New *arr Instance'}
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Newly added instances always start paused so you can test and dry-run safely before enabling scheduled hunts.
+              {editing
+                ? 'Adjust connection details, search targets, batch limits, or cooldowns. Hover any ? icon for a quick definition.'
+                : 'Newly added instances always start paused so you can test and dry-run safely before enabling scheduled hunts.'}
             </p>
           </div>
-          {editing && (
-            <button
-              type="button"
-              onClick={resetForm}
-              className="px-3 py-1.5 rounded-md bg-[#172030] border border-[#2b3952] text-xs font-medium text-slate-300 hover:text-white whitespace-nowrap shrink-0"
-            >
-              Cancel Edit
-            </button>
-          )}
+          <div className="flex items-center gap-2">
+            {openedFromDashboard && (
+              <button
+                type="button"
+                onClick={onBackToDashboard}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#172030] border border-[#2b3952] text-xs font-medium text-slate-200 hover:bg-[#1e2a3f] whitespace-nowrap shrink-0"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                Back to Dashboard
+              </button>
+            )}
+            {editing && (
+              <button
+                type="button"
+                onClick={resetForm}
+                className="px-3 py-1.5 rounded-md bg-[#172030] border border-[#2b3952] text-xs font-medium text-slate-300 hover:text-white whitespace-nowrap shrink-0"
+              >
+                Cancel Edit
+              </button>
+            )}
+          </div>
         </div>
 
         {formError && (
@@ -226,15 +296,30 @@ export function InstancesView({ instances, loading, onChanged }: InstancesViewPr
           </div>
         )}
         {formSuccess && (
-          <div className="mb-4 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-sm text-emerald-200">
-            {formSuccess}
+          <div className="mb-4 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-sm text-emerald-200 flex items-center justify-between gap-4">
+            <span>{formSuccess}</span>
+            {openedFromDashboard && (
+              <button
+                type="button"
+                onClick={onBackToDashboard}
+                className="text-xs font-medium text-emerald-100 underline hover:text-white whitespace-nowrap shrink-0"
+              >
+                Return to Dashboard
+              </button>
+            )}
           </div>
         )}
 
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-5">
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
             <label className="block space-y-1.5">
-              <span className="text-xs font-medium text-slate-300">Instance name</span>
+              <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-300">
+                Instance name
+                <InfoTip
+                  label="Instance name"
+                  text="A friendly label to identify this server in Butlarr (for example: Radarr 4K, Sonarr Anime, or Lidarr FLAC)."
+                />
+              </span>
               <input
                 type="text"
                 required
@@ -246,22 +331,34 @@ export function InstancesView({ instances, loading, onChanged }: InstancesViewPr
             </label>
 
             <label className="block space-y-1.5">
-              <span className="text-xs font-medium text-slate-300">App type</span>
+              <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-300">
+                App type
+                <InfoTip
+                  label="App type"
+                  text="Select which *arr application this instance runs. This configures the REST API endpoints and available search targets."
+                />
+              </span>
               <select
                 value={form.app_type}
                 onChange={(e) => handleAppTypeChange(e.target.value as AppType)}
                 className="w-full rounded-md bg-[#0b1019] border border-[#28354d] px-3 py-2 text-sm text-slate-100 focus:outline-none focus:border-sky-400"
               >
-                <option value="radarr">Radarr (/api/v3 · MoviesSearch)</option>
+                <option value="radarr">Radarr (/api/v3 · Movies)</option>
                 <option value="sonarr">Sonarr (/api/v3 or /api/v5)</option>
-                <option value="lidarr">Lidarr (/api/v1 · AlbumSearch)</option>
-                <option value="readarr">Readarr (/api/v1 · BookSearch)</option>
-                <option value="whisparr">Whisparr (/api/v3)</option>
+                <option value="lidarr">Lidarr (/api/v1 · Music)</option>
+                <option value="readarr">Readarr (/api/v1 · Books)</option>
+                <option value="whisparr">Whisparr (/api/v3 · Movies &amp; Scenes)</option>
               </select>
             </label>
 
             <label className="block space-y-1.5">
-              <span className="text-xs font-medium text-slate-300">API version</span>
+              <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-300">
+                API version
+                <InfoTip
+                  label="API version"
+                  text="API path prefix used by this app. Lidarr and Readarr use v1; Radarr and Whisparr use v3; Sonarr supports v3 (Sonarr v4) and v5."
+                />
+              </span>
               <select
                 value={form.api_version}
                 onChange={(e) =>
@@ -284,7 +381,13 @@ export function InstancesView({ instances, loading, onChanged }: InstancesViewPr
             </label>
 
             <label className="block space-y-1.5">
-              <span className="text-xs font-medium text-slate-300">Base URL</span>
+              <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-300">
+                Base URL
+                <InfoTip
+                  label="Base URL"
+                  text="The full internal URL Butlarr should use to reach this *arr server, including port and any URL base (e.g. http://192.168.1.10:7878)."
+                />
+              </span>
               <input
                 type="url"
                 required
@@ -296,10 +399,14 @@ export function InstancesView({ instances, loading, onChanged }: InstancesViewPr
             </label>
 
             <label className="block space-y-1.5">
-              <span className="text-xs font-medium text-slate-300">
-                API key{' '}
+              <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-300">
+                API key
+                <InfoTip
+                  label="API key"
+                  text="Found inside your *arr app under Settings → General → Security. Stored in SQLite and automatically masked in all logs and UI responses."
+                />
                 {editing && (
-                  <span className="text-slate-500 font-mono">
+                  <span className="text-slate-500 font-mono ml-1">
                     (blank keeps {editing.masked_api_key})
                   </span>
                 )}
@@ -316,7 +423,13 @@ export function InstancesView({ instances, loading, onChanged }: InstancesViewPr
             </label>
 
             <label className="block space-y-1.5">
-              <span className="text-xs font-medium text-slate-300">Selection strategy</span>
+              <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-300">
+                Selection strategy
+                <InfoTip
+                  label="Selection strategy"
+                  text="Controls which eligible items are picked first for each batch: Random spreads searches across your backlog, Newest first prioritizes recent releases, and Oldest first works through your oldest missing items."
+                />
+              </span>
               <select
                 value={form.selection_strategy}
                 onChange={(e) =>
@@ -333,30 +446,40 @@ export function InstancesView({ instances, loading, onChanged }: InstancesViewPr
               </select>
             </label>
 
-            {form.app_type === 'sonarr' && (
-              <label className="block space-y-1.5">
-                <span className="text-xs font-medium text-slate-300">
-                  Sonarr search granularity
-                </span>
-                <select
-                  value={form.sonarr_search_mode}
-                  onChange={(e) =>
-                    setForm((p) => ({
-                      ...p,
-                      sonarr_search_mode: e.target.value as SonarrSearchMode,
-                    }))
-                  }
-                  className="w-full rounded-md bg-[#0b1019] border border-[#28354d] px-3 py-2 text-sm text-slate-100 focus:outline-none focus:border-sky-400"
-                >
-                  <option value="episode">EpisodeSearch</option>
-                  <option value="season">SeasonSearch (deduplicated)</option>
-                </select>
-              </label>
-            )}
+            <label className="block space-y-1.5">
+              <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-300">
+                What to search for
+                <InfoTip
+                  label="What to search for"
+                  text={selectedTargetOption.hint}
+                />
+              </span>
+              <select
+                value={form.search_target}
+                onChange={(e) => handleSearchTargetChange(e.target.value as SearchTarget)}
+                disabled={
+                  targetOptions.length <= 1 ||
+                  (form.app_type === 'whisparr' && form.whisparr_mode === 'v2')
+                }
+                className="w-full rounded-md bg-[#0b1019] border border-[#28354d] px-3 py-2 text-sm text-slate-100 focus:outline-none focus:border-sky-400 disabled:opacity-60"
+              >
+                {targetOptions.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
 
             {form.app_type === 'whisparr' && (
               <label className="block space-y-1.5">
-                <span className="text-xs font-medium text-slate-300">Whisparr API mode</span>
+                <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-300">
+                  Whisparr API mode
+                  <InfoTip
+                    label="Whisparr API mode"
+                    text="Whisparr v3 uses the Radarr-style /movie API and supports filtering Movies vs Scenes. Legacy Whisparr v2 uses the Sonarr-style /episode API."
+                  />
+                </span>
                 <select
                   value={form.whisparr_mode}
                   onChange={(e) =>
@@ -367,14 +490,20 @@ export function InstancesView({ instances, loading, onChanged }: InstancesViewPr
                   }
                   className="w-full rounded-md bg-[#0b1019] border border-[#28354d] px-3 py-2 text-sm text-slate-100 focus:outline-none focus:border-sky-400"
                 >
-                  <option value="v3">v3 (Radarr-based · MoviesSearch)</option>
-                  <option value="v2">v2 (Sonarr-based · EpisodeSearch)</option>
+                  <option value="v3">v3 (Radarr-based · Movies &amp; Scenes)</option>
+                  <option value="v2">v2 (Legacy Sonarr-based · Episodes)</option>
                 </select>
               </label>
             )}
 
             <label className="block space-y-1.5">
-              <span className="text-xs font-medium text-slate-300">Interval (minutes)</span>
+              <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-300">
+                Interval (minutes)
+                <InfoTip
+                  label="Interval"
+                  text="How often the background scheduler wakes up to run a hunt cycle for this instance when enabled (e.g. 30 means once every 30 minutes)."
+                />
+              </span>
               <input
                 type="number"
                 min={1}
@@ -388,7 +517,13 @@ export function InstancesView({ instances, loading, onChanged }: InstancesViewPr
             </label>
 
             <label className="block space-y-1.5">
-              <span className="text-xs font-medium text-slate-300">Missing batch size</span>
+              <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-300">
+                Missing batch size
+                <InfoTip
+                  label="Missing batch size"
+                  text="Maximum number of completely missing items to search during each cycle. Set to 0 to disable missing searches for this instance."
+                />
+              </span>
               <input
                 type="number"
                 min={0}
@@ -405,7 +540,13 @@ export function InstancesView({ instances, loading, onChanged }: InstancesViewPr
             </label>
 
             <label className="block space-y-1.5">
-              <span className="text-xs font-medium text-slate-300">Cutoff batch size</span>
+              <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-300">
+                Cutoff batch size
+                <InfoTip
+                  label="Cutoff batch size"
+                  text="Maximum number of items already downloaded but below your quality profile cutoff to search for upgrades each cycle. Set to 0 to skip upgrade searches."
+                />
+              </span>
               <input
                 type="number"
                 min={0}
@@ -422,7 +563,13 @@ export function InstancesView({ instances, loading, onChanged }: InstancesViewPr
             </label>
 
             <label className="block space-y-1.5">
-              <span className="text-xs font-medium text-slate-300">Cooldown window (days)</span>
+              <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-300">
+                Cooldown window (days)
+                <InfoTip
+                  label="Cooldown window"
+                  text="After an item is searched, Butlarr waits this many days before searching it again so you don't hammer indexers for unavailable releases. Set to 0 to disable cooldowns."
+                />
+              </span>
               <input
                 type="number"
                 min={0}
@@ -439,7 +586,13 @@ export function InstancesView({ instances, loading, onChanged }: InstancesViewPr
             </label>
 
             <label className="block space-y-1.5">
-              <span className="text-xs font-medium text-slate-300">Max queue size gate</span>
+              <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-300">
+                Max queue size gate
+                <InfoTip
+                  label="Max queue size gate"
+                  text="Backpressure safety check: if this *arr instance's active download queue reaches or exceeds this number, Butlarr skips the cycle until downloads finish. Set to 0 to bypass."
+                />
+              </span>
               <input
                 type="number"
                 min={0}
@@ -456,8 +609,12 @@ export function InstancesView({ instances, loading, onChanged }: InstancesViewPr
             </label>
 
             <label className="block space-y-1.5">
-              <span className="text-xs font-medium text-slate-300">
-                Hourly search cap (0 = unlimited)
+              <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-300">
+                Hourly search cap
+                <InfoTip
+                  label="Hourly search cap"
+                  text="Hard limit on how many live search commands Butlarr can send to this specific instance within a rolling 60-minute window. Set to 0 for no per-instance cap."
+                />
               </span>
               <input
                 type="number"
@@ -485,7 +642,11 @@ export function InstancesView({ instances, loading, onChanged }: InstancesViewPr
                 }
                 className="rounded border-slate-600 bg-[#0b1019] text-sky-500 focus:ring-sky-500"
               />
-              Monitored items only
+              <span>Monitored items only</span>
+              <InfoTip
+                label="Monitored items only"
+                text="When checked, Butlarr ignores unmonitored movies, episodes, albums, or books even if they appear in wanted lists."
+              />
             </label>
 
             <label className="inline-flex items-center gap-2 text-sm text-slate-300 cursor-pointer">
@@ -497,7 +658,11 @@ export function InstancesView({ instances, loading, onChanged }: InstancesViewPr
                 }
                 className="rounded border-slate-600 bg-[#0b1019] text-sky-500 focus:ring-sky-500"
               />
-              Skip unreleased movies/scenes
+              <span>Skip unreleased movies/scenes</span>
+              <InfoTip
+                label="Skip unreleased movies/scenes"
+                text="Skips items that are not yet marked as available or have a future air/release date so searches aren't wasted before release."
+              />
             </label>
 
             <label className="inline-flex items-center gap-2 text-sm text-slate-300 cursor-pointer">
@@ -507,7 +672,11 @@ export function InstancesView({ instances, loading, onChanged }: InstancesViewPr
                 onChange={(e) => setForm((p) => ({ ...p, dry_run: e.target.checked }))}
                 className="rounded border-slate-600 bg-[#0b1019] text-sky-500 focus:ring-sky-500"
               />
-              Per-instance Dry-Run mode
+              <span>Per-instance Dry-Run mode</span>
+              <InfoTip
+                label="Per-instance Dry-Run mode"
+                text="Simulates every cycle for this instance: checks the queue, selects candidates, and writes logs without posting any search commands to your *arr server."
+              />
             </label>
           </div>
 
@@ -582,6 +751,10 @@ export function InstancesView({ instances, loading, onChanged }: InstancesViewPr
                 {instances.map((inst) => {
                   const rowTest = rowTestResults[inst.id];
                   const isConfirmingDelete = confirmDeleteId === inst.id;
+                  const targetLabel = formatSearchTargetLabel(
+                    inst.app_type,
+                    inst.search_target ?? defaultSearchTargetForApp(inst.app_type),
+                  );
 
                   return (
                     <tr
@@ -593,6 +766,8 @@ export function InstancesView({ instances, loading, onChanged }: InstancesViewPr
                         <div className="mt-0.5 text-xs font-mono text-slate-400">
                           {inst.app_type.toUpperCase()} · {inst.api_version}
                           {inst.detected_version ? ` · v${inst.detected_version}` : ''}
+                          {' · '}
+                          <span className="text-slate-300">{targetLabel}</span>
                         </div>
                       </td>
 
@@ -615,7 +790,11 @@ export function InstancesView({ instances, loading, onChanged }: InstancesViewPr
                       </td>
 
                       <td className="py-3.5 px-4 text-xs">
-                        <div className={inst.enabled ? 'text-emerald-400 font-medium' : 'text-slate-400'}>
+                        <div
+                          className={
+                            inst.enabled ? 'text-emerald-400 font-medium' : 'text-slate-400'
+                          }
+                        >
                           {inst.enabled ? 'Enabled' : 'Paused'}
                         </div>
                         {inst.dry_run && (

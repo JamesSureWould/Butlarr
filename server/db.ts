@@ -3,7 +3,9 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import {
   ALLOWED_API_VERSIONS_BY_APP,
+  ALLOWED_SEARCH_TARGETS_BY_APP,
   DEFAULT_API_VERSION_BY_APP,
+  DEFAULT_SEARCH_TARGET_BY_APP,
   type ApiVersion,
   type AppSettings,
   type AppType,
@@ -16,6 +18,7 @@ import {
   type PassType,
   type SearchHistoryCreateInput,
   type SearchHistoryEntry,
+  type SearchTarget,
   type SelectionStrategy,
   type SonarrSearchMode,
   type WhisparrMode,
@@ -45,6 +48,7 @@ interface RawInstanceRow {
   dry_run: number;
   sonarr_search_mode: SonarrSearchMode;
   whisparr_mode: WhisparrMode;
+  search_target?: string | null;
   selection_strategy: SelectionStrategy;
   interval_minutes: number;
   missing_batch_size: number;
@@ -113,6 +117,7 @@ CREATE TABLE IF NOT EXISTS instances (
   dry_run             INTEGER NOT NULL DEFAULT 0,
   sonarr_search_mode  TEXT NOT NULL DEFAULT 'episode' CHECK (sonarr_search_mode IN ('episode', 'season')),
   whisparr_mode       TEXT NOT NULL DEFAULT 'v3' CHECK (whisparr_mode IN ('v2', 'v3')),
+  search_target       TEXT NOT NULL DEFAULT 'default',
   selection_strategy  TEXT NOT NULL DEFAULT 'random' CHECK (selection_strategy IN ('random', 'newest_first', 'oldest_first')),
   interval_minutes    INTEGER NOT NULL DEFAULT 30 CHECK (interval_minutes >= 1),
   missing_batch_size  INTEGER NOT NULL DEFAULT 2 CHECK (missing_batch_size >= 0),
@@ -134,7 +139,7 @@ CREATE TABLE IF NOT EXISTS instances (
 CREATE TABLE IF NOT EXISTS search_history (
   id                  INTEGER PRIMARY KEY AUTOINCREMENT,
   instance_id         INTEGER NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
-  media_type          TEXT NOT NULL CHECK (media_type IN ('movie', 'episode', 'season', 'album', 'book', 'scene')),
+  media_type          TEXT NOT NULL CHECK (media_type IN ('movie', 'episode', 'season', 'series', 'album', 'artist', 'book', 'author', 'scene')),
   external_id         TEXT NOT NULL,
   parent_id           TEXT,
   title               TEXT NOT NULL,
@@ -183,7 +188,27 @@ function resolveApiVersion(appType: AppType, requested?: ApiVersion): ApiVersion
   return DEFAULT_API_VERSION_BY_APP[appType];
 }
 
+function resolveSearchTarget(
+  appType: AppType,
+  requested?: string | null,
+  legacySonarrMode?: SonarrSearchMode,
+): SearchTarget {
+  const allowed = ALLOWED_SEARCH_TARGETS_BY_APP[appType];
+  if (requested && (allowed as readonly string[]).includes(requested)) {
+    return requested as SearchTarget;
+  }
+  if (appType === 'sonarr' && legacySonarrMode) {
+    return legacySonarrMode;
+  }
+  return DEFAULT_SEARCH_TARGET_BY_APP[appType];
+}
+
 function mapInstanceRow(row: RawInstanceRow): InstanceRecord {
+  const searchTarget = resolveSearchTarget(
+    row.app_type,
+    row.search_target,
+    row.sonarr_search_mode,
+  );
   return {
     id: row.id,
     name: row.name,
@@ -193,8 +218,10 @@ function mapInstanceRow(row: RawInstanceRow): InstanceRecord {
     api_version: row.api_version,
     enabled: Boolean(row.enabled),
     dry_run: Boolean(row.dry_run),
-    sonarr_search_mode: row.sonarr_search_mode,
+    sonarr_search_mode:
+      searchTarget === 'season' ? 'season' : row.sonarr_search_mode,
     whisparr_mode: row.whisparr_mode,
+    search_target: searchTarget,
     selection_strategy: row.selection_strategy,
     interval_minutes: row.interval_minutes,
     missing_batch_size: row.missing_batch_size,
@@ -280,6 +307,82 @@ export class DatabaseStore {
     this.db.pragma('foreign_keys = ON');
     this.db.pragma('busy_timeout = 5000');
     this.db.exec(SCHEMA_SQL);
+    this.runMigrations();
+  }
+
+  private runMigrations(): void {
+    const columns = this.db
+      .prepare('PRAGMA table_info(instances)')
+      .all() as { name: string }[];
+    if (!columns.some((c) => c.name === 'search_target')) {
+      this.db.exec(
+        "ALTER TABLE instances ADD COLUMN search_target TEXT NOT NULL DEFAULT 'default'",
+      );
+      this.db.exec(
+        `UPDATE instances
+         SET search_target = CASE app_type
+           WHEN 'sonarr' THEN sonarr_search_mode
+           WHEN 'radarr' THEN 'movie'
+           WHEN 'lidarr' THEN 'album'
+           WHEN 'readarr' THEN 'book'
+           WHEN 'whisparr' THEN 'both'
+           ELSE 'default'
+         END
+         WHERE search_target = 'default'`,
+      );
+    }
+
+    const histTable = this.db
+      .prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'search_history'",
+      )
+      .get() as { sql?: string } | undefined;
+    if (histTable?.sql && !histTable.sql.includes("'artist'")) {
+      this.db.pragma('foreign_keys = OFF');
+      const migrateHistory = this.db.transaction(() => {
+        this.db.exec(`
+          CREATE TABLE search_history_new (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            instance_id         INTEGER NOT NULL REFERENCES instances(id) ON DELETE CASCADE,
+            media_type          TEXT NOT NULL CHECK (media_type IN ('movie', 'episode', 'season', 'series', 'album', 'artist', 'book', 'author', 'scene')),
+            external_id         TEXT NOT NULL,
+            parent_id           TEXT,
+            title               TEXT NOT NULL,
+            pass_type           TEXT NOT NULL CHECK (pass_type IN ('missing', 'cutoff')),
+            command_name        TEXT NOT NULL,
+            is_dry_run          INTEGER NOT NULL DEFAULT 0,
+            status              TEXT NOT NULL CHECK (status IN ('triggered', 'dry_run', 'failed')),
+            error_message       TEXT,
+            cooldown_active     INTEGER NOT NULL DEFAULT 1,
+            searched_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+          );
+          INSERT INTO search_history_new (
+            id, instance_id, media_type, external_id, parent_id, title,
+            pass_type, command_name, is_dry_run, status, error_message,
+            cooldown_active, searched_at
+          )
+          SELECT id, instance_id, media_type, external_id, parent_id, title,
+                 pass_type, command_name, is_dry_run, status, error_message,
+                 cooldown_active, searched_at
+          FROM search_history;
+          DROP TABLE search_history;
+          ALTER TABLE search_history_new RENAME TO search_history;
+          CREATE INDEX IF NOT EXISTS idx_history_cooldown
+            ON search_history (instance_id, media_type, external_id, pass_type, cooldown_active, is_dry_run, searched_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_history_hourly_instance
+            ON search_history (instance_id, is_dry_run, status, searched_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_history_hourly_global
+            ON search_history (is_dry_run, status, searched_at DESC);
+          CREATE INDEX IF NOT EXISTS idx_history_recent
+            ON search_history (searched_at DESC);
+        `);
+      });
+      try {
+        migrateHistory();
+      } finally {
+        this.db.pragma('foreign_keys = ON');
+      }
+    }
   }
 
   ping(): boolean {
@@ -393,18 +496,25 @@ export class DatabaseStore {
     }
 
     const apiVersion = resolveApiVersion(input.app_type, input.api_version);
+    const searchTarget = resolveSearchTarget(
+      input.app_type,
+      input.search_target,
+      input.sonarr_search_mode,
+    );
+    const sonarrMode: SonarrSearchMode =
+      searchTarget === 'season' ? 'season' : (input.sonarr_search_mode ?? 'episode');
     const now = utcNowIso();
 
     const result = this.db
       .prepare(
         `INSERT INTO instances (
           name, app_type, base_url, api_key, api_version,
-          enabled, dry_run, sonarr_search_mode, whisparr_mode,
+          enabled, dry_run, sonarr_search_mode, whisparr_mode, search_target,
           selection_strategy, interval_minutes, missing_batch_size,
           cutoff_batch_size, cooldown_days, max_queue_size,
           hourly_search_cap, monitored_only, skip_unreleased,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         cleanName,
@@ -414,8 +524,9 @@ export class DatabaseStore {
         apiVersion,
         0, // Always start paused/disabled for safety
         input.dry_run ? 1 : 0,
-        input.sonarr_search_mode ?? 'episode',
+        sonarrMode,
         input.whisparr_mode ?? 'v3',
+        searchTarget,
         input.selection_strategy ?? 'random',
         Math.max(1, Math.min(10080, Math.floor(input.interval_minutes ?? 30))),
         Math.max(0, Math.min(100, Math.floor(input.missing_batch_size ?? 2))),
@@ -464,6 +575,17 @@ export class DatabaseStore {
       nextAppType,
       patch.api_version ?? existing.api_version,
     );
+    const nextSearchTarget = resolveSearchTarget(
+      nextAppType,
+      patch.search_target ?? (patch.app_type && patch.app_type !== existing.app_type ? undefined : existing.search_target),
+      patch.sonarr_search_mode ?? existing.sonarr_search_mode,
+    );
+    const nextSonarrMode: SonarrSearchMode =
+      nextSearchTarget === 'season'
+        ? 'season'
+        : nextSearchTarget === 'episode'
+          ? 'episode'
+          : (patch.sonarr_search_mode ?? existing.sonarr_search_mode);
 
     const now = utcNowIso();
     this.db
@@ -478,6 +600,7 @@ export class DatabaseStore {
              dry_run = ?,
              sonarr_search_mode = ?,
              whisparr_mode = ?,
+             search_target = ?,
              selection_strategy = ?,
              interval_minutes = ?,
              missing_batch_size = ?,
@@ -498,8 +621,9 @@ export class DatabaseStore {
         nextApiVersion,
         (patch.enabled ?? existing.enabled) ? 1 : 0,
         (patch.dry_run ?? existing.dry_run) ? 1 : 0,
-        patch.sonarr_search_mode ?? existing.sonarr_search_mode,
+        nextSonarrMode,
         patch.whisparr_mode ?? existing.whisparr_mode,
+        nextSearchTarget,
         patch.selection_strategy ?? existing.selection_strategy,
         Math.max(
           1,
@@ -613,7 +737,7 @@ export class DatabaseStore {
 
   getActiveCooldownIds(params: {
     instanceId: number;
-    mediaType: MediaType;
+    mediaType: MediaType | null;
     passType: PassType;
     cooldownDays: number;
   }): Set<string> {
@@ -627,21 +751,37 @@ export class DatabaseStore {
       .toISOString()
       .replace(/\.\d{3}Z$/, 'Z');
 
-    const rows = this.db
-      .prepare(
-        `SELECT DISTINCT external_id
-         FROM search_history
-         WHERE instance_id = ?
-           AND media_type = ?
-           AND pass_type = ?
-           AND cooldown_active = 1
-           AND is_dry_run = 0
-           AND status = 'triggered'
-           AND searched_at >= ?`,
-      )
-      .all(params.instanceId, params.mediaType, params.passType, cutoffIso) as {
-      external_id: string;
-    }[];
+    const rows =
+      params.mediaType === null
+        ? (this.db
+            .prepare(
+              `SELECT DISTINCT external_id
+               FROM search_history
+               WHERE instance_id = ?
+                 AND pass_type = ?
+                 AND cooldown_active = 1
+                 AND is_dry_run = 0
+                 AND status = 'triggered'
+                 AND searched_at >= ?`,
+            )
+            .all(params.instanceId, params.passType, cutoffIso) as {
+            external_id: string;
+          }[])
+        : (this.db
+            .prepare(
+              `SELECT DISTINCT external_id
+               FROM search_history
+               WHERE instance_id = ?
+                 AND media_type = ?
+                 AND pass_type = ?
+                 AND cooldown_active = 1
+                 AND is_dry_run = 0
+                 AND status = 'triggered'
+                 AND searched_at >= ?`,
+            )
+            .all(params.instanceId, params.mediaType, params.passType, cutoffIso) as {
+            external_id: string;
+          }[]);
 
     return new Set(rows.map((r) => String(r.external_id)));
   }

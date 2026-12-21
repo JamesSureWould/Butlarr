@@ -9,8 +9,10 @@ import { AppLogger } from './server/logger.ts';
 import { HuntScheduler } from './server/scheduler.ts';
 import { maskApiKey, validateArrUrl } from './server/security.ts';
 import {
+  ALLOWED_SEARCH_TARGETS_BY_APP,
   APP_TYPES,
   DEFAULT_API_VERSION_BY_APP,
+  DEFAULT_SEARCH_TARGET_BY_APP,
   type ApiVersion,
   type AppType,
   type InstanceCreateInput,
@@ -19,6 +21,7 @@ import {
   type LogLevel,
   type PassType,
   type PublicInstance,
+  type SearchTarget,
   type SelectionStrategy,
   type SonarrSearchMode,
   type WhisparrMode,
@@ -76,6 +79,20 @@ function isSonarrMode(val: unknown): val is SonarrSearchMode {
 
 function isWhisparrMode(val: unknown): val is WhisparrMode {
   return val === 'v2' || val === 'v3';
+}
+
+function isSearchTargetForApp(appType: AppType, val: unknown): val is SearchTarget {
+  return (
+    typeof val === 'string' &&
+    (ALLOWED_SEARCH_TARGETS_BY_APP[appType] as readonly string[]).includes(val)
+  );
+}
+
+function isAnySearchTarget(val: unknown): val is SearchTarget {
+  if (typeof val !== 'string') return false;
+  return Object.values(ALLOWED_SEARCH_TARGETS_BY_APP).some((list) =>
+    (list as readonly string[]).includes(val),
+  );
 }
 
 function parseOptionalNumber(val: unknown): number | undefined {
@@ -198,6 +215,9 @@ async function startServer(): Promise<void> {
         ? body.sonarr_search_mode
         : 'episode',
       whisparr_mode: isWhisparrMode(body.whisparr_mode) ? body.whisparr_mode : 'v3',
+      search_target: isSearchTargetForApp(body.app_type, body.search_target)
+        ? body.search_target
+        : undefined,
       selection_strategy: isSelectionStrategy(body.selection_strategy)
         ? body.selection_strategy
         : 'random',
@@ -252,6 +272,9 @@ async function startServer(): Promise<void> {
     }
     if (isWhisparrMode(body.whisparr_mode)) {
       patch.whisparr_mode = body.whisparr_mode;
+    }
+    if (isAnySearchTarget(body.search_target)) {
+      patch.search_target = body.search_target;
     }
     if (isSelectionStrategy(body.selection_strategy)) {
       patch.selection_strategy = body.selection_strategy;
@@ -362,6 +385,9 @@ async function startServer(): Promise<void> {
           ? body.sonarr_search_mode
           : 'episode',
         whisparr_mode: isWhisparrMode(body.whisparr_mode) ? body.whisparr_mode : 'v3',
+        search_target: isSearchTargetForApp(body.app_type, body.search_target)
+          ? body.search_target
+          : DEFAULT_SEARCH_TARGET_BY_APP[body.app_type],
       },
       settings.request_timeout_seconds,
       logger,

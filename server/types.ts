@@ -2,9 +2,31 @@ export type AppType = 'radarr' | 'sonarr' | 'lidarr' | 'readarr' | 'whisparr';
 export type ApiVersion = 'v1' | 'v3' | 'v5';
 export type SonarrSearchMode = 'episode' | 'season';
 export type WhisparrMode = 'v2' | 'v3';
+export type SearchTarget =
+  | 'movie'
+  | 'episode'
+  | 'season'
+  | 'series'
+  | 'album'
+  | 'songs'
+  | 'artist'
+  | 'book'
+  | 'author'
+  | 'both'
+  | 'scenes'
+  | 'movies';
 export type SelectionStrategy = 'random' | 'newest_first' | 'oldest_first';
 export type PassType = 'missing' | 'cutoff';
-export type MediaType = 'movie' | 'episode' | 'season' | 'album' | 'book' | 'scene';
+export type MediaType =
+  | 'movie'
+  | 'episode'
+  | 'season'
+  | 'series'
+  | 'album'
+  | 'artist'
+  | 'book'
+  | 'author'
+  | 'scene';
 export type SearchStatus = 'triggered' | 'dry_run' | 'failed';
 export type LogLevel = 'DEBUG' | 'INFO' | 'WARNING' | 'ERROR';
 
@@ -32,6 +54,22 @@ export const ALLOWED_API_VERSIONS_BY_APP: Record<AppType, readonly ApiVersion[]>
   whisparr: ['v3'],
 };
 
+export const DEFAULT_SEARCH_TARGET_BY_APP: Record<AppType, SearchTarget> = {
+  radarr: 'movie',
+  sonarr: 'episode',
+  lidarr: 'album',
+  readarr: 'book',
+  whisparr: 'both',
+};
+
+export const ALLOWED_SEARCH_TARGETS_BY_APP: Record<AppType, readonly SearchTarget[]> = {
+  radarr: ['movie'],
+  sonarr: ['episode', 'season', 'series'],
+  lidarr: ['album', 'songs', 'artist'],
+  readarr: ['book', 'author'],
+  whisparr: ['both', 'scenes', 'movies'],
+};
+
 export interface AppSettings {
   global_dry_run: boolean;
   global_hourly_cap: number;
@@ -51,6 +89,7 @@ export interface InstanceRecord {
   dry_run: boolean;
   sonarr_search_mode: SonarrSearchMode;
   whisparr_mode: WhisparrMode;
+  search_target: SearchTarget;
   selection_strategy: SelectionStrategy;
   interval_minutes: number;
   missing_batch_size: number;
@@ -86,6 +125,7 @@ export interface InstanceCreateInput {
   dry_run?: boolean;
   sonarr_search_mode?: SonarrSearchMode;
   whisparr_mode?: WhisparrMode;
+  search_target?: SearchTarget;
   selection_strategy?: SelectionStrategy;
   interval_minutes?: number;
   missing_batch_size?: number;
@@ -107,6 +147,7 @@ export interface InstanceUpdateInput {
   dry_run?: boolean;
   sonarr_search_mode?: SonarrSearchMode;
   whisparr_mode?: WhisparrMode;
+  search_target?: SearchTarget;
   selection_strategy?: SelectionStrategy;
   interval_minutes?: number;
   missing_batch_size?: number;

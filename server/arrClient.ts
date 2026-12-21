@@ -8,6 +8,7 @@ import type {
   MediaItem,
   MediaType,
   QueueStatus,
+  SearchTarget,
   SelectionStrategy,
   SonarrSearchMode,
   SystemInfo,
@@ -678,15 +679,64 @@ export class SonarrClient extends BaseArrClient {
   readonly appType: AppType = 'sonarr';
   readonly defaultApiVersion: ApiVersion = 'v3';
   readonly defaultSortKey = 'airDateUtc';
-  private readonly searchMode: SonarrSearchMode;
+  private readonly searchTarget: 'episode' | 'season' | 'series';
 
-  constructor(config: BaseClientConfig & { searchMode?: SonarrSearchMode }) {
+  constructor(
+    config: BaseClientConfig & {
+      searchMode?: SonarrSearchMode;
+      searchTarget?: SearchTarget;
+    },
+  ) {
     super(config, 'v3');
-    this.searchMode = config.searchMode ?? 'episode';
+    if (
+      config.searchTarget === 'episode' ||
+      config.searchTarget === 'season' ||
+      config.searchTarget === 'series'
+    ) {
+      this.searchTarget = config.searchTarget;
+    } else {
+      this.searchTarget = config.searchMode ?? 'episode';
+    }
   }
 
   private parseRecords(records: Record<string, unknown>[]): MediaItem[] {
-    if (this.searchMode === 'season') {
+    if (this.searchTarget === 'series') {
+      const grouped = new Map<string, MediaItem>();
+      for (const ep of records) {
+        const seriesId = ep.seriesId;
+        if (typeof seriesId !== 'number') continue;
+        const key = `series:${seriesId}`;
+        const airMs = parseIsoTimestamp(ep.airDateUtc ?? ep.airDate);
+        const existing = grouped.get(key);
+        if (existing) {
+          if (airMs !== null && (existing.sortDate === null || airMs > existing.sortDate)) {
+            existing.sortDate = airMs;
+          }
+          continue;
+        }
+        const series =
+          ep.series && typeof ep.series === 'object'
+            ? (ep.series as Record<string, unknown>)
+            : {};
+        const seriesTitle =
+          typeof series.title === 'string' && series.title.trim()
+            ? series.title.trim()
+            : `Series #${seriesId}`;
+
+        grouped.set(key, {
+          externalId: key,
+          mediaType: 'series',
+          title: seriesTitle,
+          sortDate: airMs,
+          rawId: seriesId,
+          parentId: String(seriesId),
+          seasonNumber: null,
+        });
+      }
+      return Array.from(grouped.values());
+    }
+
+    if (this.searchTarget === 'season') {
       const grouped = new Map<string, MediaItem>();
       for (const ep of records) {
         const seriesId = ep.seriesId;
@@ -783,6 +833,17 @@ export class SonarrClient extends BaseArrClient {
   }
 
   async triggerSearch(item: MediaItem): Promise<CommandResult> {
+    if (item.mediaType === 'series') {
+      const seriesId = item.rawId ?? (item.parentId ? Number(item.parentId) : null);
+      if (seriesId === null || Number.isNaN(seriesId)) {
+        throw new ArrApiError(
+          `Cannot trigger SeriesSearch without seriesId for ${item.title}`,
+          null,
+          '/command',
+        );
+      }
+      return this.postCommand({ name: 'SeriesSearch', seriesId });
+    }
     if (item.mediaType === 'season') {
       if (!item.parentId || item.seasonNumber === null) {
         throw new ArrApiError(
@@ -812,16 +873,79 @@ export class LidarrClient extends BaseArrClient {
   readonly appType: AppType = 'lidarr';
   readonly defaultApiVersion: ApiVersion = 'v1';
   readonly defaultSortKey = 'releaseDate';
+  private readonly searchTarget: 'album' | 'songs' | 'artist';
 
-  constructor(config: BaseClientConfig) {
+  constructor(config: BaseClientConfig & { searchTarget?: SearchTarget }) {
     super(config, 'v1');
+    this.searchTarget =
+      config.searchTarget === 'songs' || config.searchTarget === 'artist'
+        ? config.searchTarget
+        : 'album';
   }
 
-  private parseAlbums(records: Record<string, unknown>[]): MediaItem[] {
+  private parseAlbums(
+    records: Record<string, unknown>[],
+    missingPass: boolean,
+  ): MediaItem[] {
+    if (this.searchTarget === 'artist') {
+      const grouped = new Map<string, MediaItem>();
+      for (const album of records) {
+        const artistId = album.artistId;
+        if (typeof artistId !== 'number') continue;
+        const key = `artist:${artistId}`;
+        const relMs = parseIsoTimestamp(album.releaseDate);
+        const existing = grouped.get(key);
+        if (existing) {
+          if (relMs !== null && (existing.sortDate === null || relMs > existing.sortDate)) {
+            existing.sortDate = relMs;
+          }
+          continue;
+        }
+        const artist =
+          album.artist && typeof album.artist === 'object'
+            ? (album.artist as Record<string, unknown>)
+            : {};
+        const artistName =
+          typeof artist.artistName === 'string' && artist.artistName.trim()
+            ? artist.artistName.trim()
+            : `Artist #${artistId}`;
+
+        grouped.set(key, {
+          externalId: key,
+          mediaType: 'artist',
+          title: artistName,
+          sortDate: relMs,
+          rawId: artistId,
+          parentId: String(artistId),
+          seasonNumber: null,
+        });
+      }
+      return Array.from(grouped.values());
+    }
+
     const items: MediaItem[] = [];
     for (const album of records) {
       const albumId = album.id;
       if (typeof albumId !== 'number') continue;
+
+      // In "songs" mode on the missing pass, prioritize albums that have some tracks
+      // downloaded but are still missing individual songs (partial albums).
+      if (this.searchTarget === 'songs' && missingPass) {
+        const stats =
+          album.statistics && typeof album.statistics === 'object'
+            ? (album.statistics as Record<string, unknown>)
+            : null;
+        if (
+          stats &&
+          typeof stats.trackFileCount === 'number' &&
+          typeof stats.trackCount === 'number'
+        ) {
+          if (stats.trackFileCount <= 0 || stats.trackFileCount >= stats.trackCount) {
+            continue;
+          }
+        }
+      }
+
       const artist =
         album.artist && typeof album.artist === 'object'
           ? (album.artist as Record<string, unknown>)
@@ -831,10 +955,12 @@ export class LidarrClient extends BaseArrClient {
         typeof album.title === 'string' && album.title.trim()
           ? album.title.trim()
           : `Album #${albumId}`;
+      const suffix = this.searchTarget === 'songs' && missingPass ? ' (missing songs)' : '';
+
       items.push({
         externalId: String(albumId),
         mediaType: 'album',
-        title: artistName ? `${artistName} - ${albumTitle}` : albumTitle,
+        title: `${artistName ? `${artistName} - ${albumTitle}` : albumTitle}${suffix}`,
         sortDate: parseIsoTimestamp(album.releaseDate),
         rawId: albumId,
         parentId: typeof album.artistId === 'number' ? String(album.artistId) : null,
@@ -854,7 +980,7 @@ export class LidarrClient extends BaseArrClient {
     return this.collectPaginatedWanted(
       '/wanted/missing',
       options,
-      (records) => this.parseAlbums(records),
+      (records) => this.parseAlbums(records, true),
       this.wantedParams(options.monitoredOnly),
     );
   }
@@ -863,12 +989,22 @@ export class LidarrClient extends BaseArrClient {
     return this.collectPaginatedWanted(
       '/wanted/cutoff',
       options,
-      (records) => this.parseAlbums(records),
+      (records) => this.parseAlbums(records, false),
       this.wantedParams(options.monitoredOnly),
     );
   }
 
   async triggerSearch(item: MediaItem): Promise<CommandResult> {
+    if (item.mediaType === 'artist') {
+      if (item.rawId === null) {
+        throw new ArrApiError(
+          `Cannot trigger ArtistSearch without artist ID for ${item.title}`,
+          null,
+          '/command',
+        );
+      }
+      return this.postCommand({ name: 'ArtistSearch', artistId: item.rawId });
+    }
     if (item.rawId === null) {
       throw new ArrApiError(
         `Cannot trigger AlbumSearch without album ID for ${item.title}`,
@@ -884,12 +1020,50 @@ export class ReadarrClient extends BaseArrClient {
   readonly appType: AppType = 'readarr';
   readonly defaultApiVersion: ApiVersion = 'v1';
   readonly defaultSortKey = 'releaseDate';
+  private readonly searchTarget: 'book' | 'author';
 
-  constructor(config: BaseClientConfig) {
+  constructor(config: BaseClientConfig & { searchTarget?: SearchTarget }) {
     super(config, 'v1');
+    this.searchTarget = config.searchTarget === 'author' ? 'author' : 'book';
   }
 
   private parseBooks(records: Record<string, unknown>[]): MediaItem[] {
+    if (this.searchTarget === 'author') {
+      const grouped = new Map<string, MediaItem>();
+      for (const book of records) {
+        const authorId = book.authorId;
+        if (typeof authorId !== 'number') continue;
+        const key = `author:${authorId}`;
+        const relMs = parseIsoTimestamp(book.releaseDate);
+        const existing = grouped.get(key);
+        if (existing) {
+          if (relMs !== null && (existing.sortDate === null || relMs > existing.sortDate)) {
+            existing.sortDate = relMs;
+          }
+          continue;
+        }
+        const author =
+          book.author && typeof book.author === 'object'
+            ? (book.author as Record<string, unknown>)
+            : {};
+        const authorName =
+          typeof author.authorName === 'string' && author.authorName.trim()
+            ? author.authorName.trim()
+            : `Author #${authorId}`;
+
+        grouped.set(key, {
+          externalId: key,
+          mediaType: 'author',
+          title: authorName,
+          sortDate: relMs,
+          rawId: authorId,
+          parentId: String(authorId),
+          seasonNumber: null,
+        });
+      }
+      return Array.from(grouped.values());
+    }
+
     const items: MediaItem[] = [];
     for (const book of records) {
       const bookId = book.id;
@@ -951,6 +1125,16 @@ export class ReadarrClient extends BaseArrClient {
   }
 
   async triggerSearch(item: MediaItem): Promise<CommandResult> {
+    if (item.mediaType === 'author') {
+      if (item.rawId === null) {
+        throw new ArrApiError(
+          `Cannot trigger AuthorSearch without author ID for ${item.title}`,
+          null,
+          '/command',
+        );
+      }
+      return this.postCommand({ name: 'AuthorSearch', authorId: item.rawId });
+    }
     if (item.rawId === null) {
       throw new ArrApiError(
         `Cannot trigger BookSearch without book ID for ${item.title}`,
@@ -962,16 +1146,50 @@ export class ReadarrClient extends BaseArrClient {
   }
 }
 
+function detectWhisparrItemType(record: Record<string, unknown>): 'movie' | 'scene' {
+  const rawType = typeof record.itemType === 'string' ? record.itemType.toLowerCase() : '';
+  if (rawType === 'movie') return 'movie';
+  if (rawType === 'scene') return 'scene';
+  if (typeof record.stashId === 'string' && record.stashId.trim().length > 0) return 'scene';
+  if (typeof record.tmdbId === 'number' && record.tmdbId > 0) return 'movie';
+  return 'scene';
+}
+
 export class WhisparrClient extends RadarrClient {
   override readonly appType: AppType = 'whisparr';
   override readonly defaultApiVersion: ApiVersion = 'v3';
   override readonly defaultSortKey = 'airDateUtc';
   protected override readonly itemMediaType: MediaType = 'scene';
   private readonly whisparrMode: WhisparrMode;
+  private readonly searchTarget: 'both' | 'scenes' | 'movies';
 
-  constructor(config: BaseClientConfig & { whisparrMode?: WhisparrMode }) {
+  constructor(
+    config: BaseClientConfig & {
+      whisparrMode?: WhisparrMode;
+      searchTarget?: SearchTarget;
+    },
+  ) {
     super(config);
     this.whisparrMode = config.whisparrMode ?? 'v3';
+    this.searchTarget =
+      config.searchTarget === 'scenes' || config.searchTarget === 'movies'
+        ? config.searchTarget
+        : 'both';
+  }
+
+  private matchesWhisparrTarget(record: Record<string, unknown>): boolean {
+    if (this.searchTarget === 'both') return true;
+    const itemType = detectWhisparrItemType(record);
+    return this.searchTarget === 'movies' ? itemType === 'movie' : itemType === 'scene';
+  }
+
+  protected override toMovieMediaItem(movie: Record<string, unknown>): MediaItem | null {
+    const item = super.toMovieMediaItem(movie);
+    if (!item) return null;
+    return {
+      ...item,
+      mediaType: detectWhisparrItemType(movie),
+    };
   }
 
   private parseV2Episodes(records: Record<string, unknown>[]): MediaItem[] {
@@ -1012,7 +1230,21 @@ export class WhisparrClient extends RadarrClient {
         params,
       );
     }
-    return super.getMissing(options);
+
+    if (options.limit <= 0) return [];
+    const movies = await this.getAllMovies();
+    const candidates: MediaItem[] = [];
+    for (const movie of movies) {
+      if (!this.matchesWhisparrTarget(movie)) continue;
+      if (options.monitoredOnly && movie.monitored !== true) continue;
+      if (movie.hasFile === true) continue;
+      if (options.skipUnreleased && movie.isAvailable === false) continue;
+
+      const item = this.toMovieMediaItem(movie);
+      if (!item || options.excludeIds.has(item.externalId)) continue;
+      candidates.push(item);
+    }
+    return sortMediaItems(candidates, options.strategy).slice(0, options.limit);
   }
 
   override async getCutoffUnmet(options: WantedQueryOptions): Promise<MediaItem[]> {
@@ -1026,7 +1258,23 @@ export class WhisparrClient extends RadarrClient {
         params,
       );
     }
-    return super.getCutoffUnmet(options);
+
+    if (options.limit <= 0) return [];
+    const [movies, profiles] = await Promise.all([
+      this.getAllMovies(),
+      this.getQualityProfiles(),
+    ]);
+    const candidates: MediaItem[] = [];
+    for (const movie of movies) {
+      if (!this.matchesWhisparrTarget(movie)) continue;
+      if (options.monitoredOnly && movie.monitored !== true) continue;
+      if (!isMovieCutoffUnmet(movie, profiles)) continue;
+
+      const item = this.toMovieMediaItem(movie);
+      if (!item || options.excludeIds.has(item.externalId)) continue;
+      candidates.push(item);
+    }
+    return sortMediaItems(candidates, options.strategy).slice(0, options.limit);
   }
 
   override async triggerSearch(item: MediaItem): Promise<CommandResult> {
@@ -1054,6 +1302,7 @@ export function createArrClient(
     | 'api_version'
     | 'sonarr_search_mode'
     | 'whisparr_mode'
+    | 'search_target'
   >,
   timeoutSeconds: number,
   logger?: AppLogger,
@@ -1074,15 +1323,23 @@ export function createArrClient(
       return new SonarrClient({
         ...common,
         searchMode: instance.sonarr_search_mode,
+        searchTarget: instance.search_target,
       });
     case 'lidarr':
-      return new LidarrClient(common);
+      return new LidarrClient({
+        ...common,
+        searchTarget: instance.search_target,
+      });
     case 'readarr':
-      return new ReadarrClient(common);
+      return new ReadarrClient({
+        ...common,
+        searchTarget: instance.search_target,
+      });
     case 'whisparr':
       return new WhisparrClient({
         ...common,
         whisparrMode: instance.whisparr_mode,
+        searchTarget: instance.search_target,
       });
   }
 }
