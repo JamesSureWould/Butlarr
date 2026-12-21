@@ -1,6 +1,8 @@
 import type { AppLogger } from './logger.ts';
 import { maskApiKey } from './security.ts';
 import type {
+  ActivityQueueItem,
+  ActivityTaskItem,
   ApiVersion,
   AppType,
   CommandResult,
@@ -287,6 +289,188 @@ export abstract class BaseArrClient {
       (fallback as Record<string, unknown>).totalRecords ?? 0,
     );
     return { totalCount: totalRecords, count: totalRecords };
+  }
+
+  async getQueueItems(
+    pageSize = 25,
+  ): Promise<{ totalRecords: number; items: ActivityQueueItem[] }> {
+    const data = await this.requestJson('GET', '/queue', {
+      params: { page: 1, pageSize },
+    });
+
+    let rawRecords: unknown[] = [];
+    let totalRecords = 0;
+
+    if (Array.isArray(data)) {
+      rawRecords = data;
+      totalRecords = data.length;
+    } else if (data && typeof data === 'object') {
+      const obj = data as Record<string, unknown>;
+      rawRecords = Array.isArray(obj.records) ? obj.records : [];
+      totalRecords =
+        typeof obj.totalRecords === 'number' ? obj.totalRecords : rawRecords.length;
+    } else {
+      throw new ArrApiError(
+        `Unexpected /queue response from ${this.appType}`,
+        null,
+        '/queue',
+      );
+    }
+
+    const items: ActivityQueueItem[] = [];
+    for (const raw of rawRecords) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const rec = raw as Record<string, unknown>;
+      const id = typeof rec.id === 'number' ? rec.id : items.length + 1;
+
+      const fallbackTitle = this.extractQueueFallbackTitle(rec);
+      const title =
+        typeof rec.title === 'string' && rec.title.trim()
+          ? rec.title.trim()
+          : fallbackTitle;
+
+      const sizeBytes =
+        typeof rec.size === 'number' && Number.isFinite(rec.size) ? rec.size : null;
+      const sizeLeftBytes =
+        typeof rec.sizeleft === 'number' && Number.isFinite(rec.sizeleft)
+          ? rec.sizeleft
+          : null;
+
+      let progressPercent: number | null = null;
+      if (sizeBytes !== null && sizeBytes > 0 && sizeLeftBytes !== null) {
+        const pct = ((sizeBytes - sizeLeftBytes) / sizeBytes) * 100;
+        progressPercent = Math.max(0, Math.min(100, Math.round(pct * 10) / 10));
+      }
+
+      let quality: string | null = null;
+      if (rec.quality && typeof rec.quality === 'object' && !Array.isArray(rec.quality)) {
+        const qOuter = rec.quality as Record<string, unknown>;
+        if (
+          qOuter.quality &&
+          typeof qOuter.quality === 'object' &&
+          !Array.isArray(qOuter.quality)
+        ) {
+          const qName = (qOuter.quality as Record<string, unknown>).name;
+          if (typeof qName === 'string' && qName.trim()) {
+            quality = qName.trim();
+          }
+        }
+      }
+
+      const messages: string[] = [];
+      if (typeof rec.errorMessage === 'string' && rec.errorMessage.trim()) {
+        messages.push(rec.errorMessage.trim());
+      }
+      if (Array.isArray(rec.statusMessages)) {
+        for (const sm of rec.statusMessages) {
+          if (!sm || typeof sm !== 'object' || Array.isArray(sm)) continue;
+          const smObj = sm as Record<string, unknown>;
+          const smMsgs = Array.isArray(smObj.messages)
+            ? smObj.messages.filter(
+                (m): m is string => typeof m === 'string' && m.trim().length > 0,
+              )
+            : [];
+          if (smMsgs.length > 0) {
+            for (const m of smMsgs) {
+              if (!messages.includes(m.trim())) messages.push(m.trim());
+            }
+          } else if (typeof smObj.title === 'string' && smObj.title.trim()) {
+            const t = smObj.title.trim();
+            if (!messages.includes(t)) messages.push(t);
+          }
+        }
+      }
+
+      items.push({
+        id,
+        title,
+        status:
+          typeof rec.status === 'string' && rec.status.trim()
+            ? rec.status.trim()
+            : 'unknown',
+        tracked_download_status:
+          typeof rec.trackedDownloadStatus === 'string' &&
+          rec.trackedDownloadStatus.trim()
+            ? rec.trackedDownloadStatus.trim()
+            : null,
+        tracked_download_state:
+          typeof rec.trackedDownloadState === 'string' &&
+          rec.trackedDownloadState.trim()
+            ? rec.trackedDownloadState.trim()
+            : null,
+        progress_percent: progressPercent,
+        size_bytes: sizeBytes,
+        size_left_bytes: sizeLeftBytes,
+        time_left:
+          typeof rec.timeleft === 'string' && rec.timeleft.trim()
+            ? rec.timeleft.trim()
+            : null,
+        protocol:
+          typeof rec.protocol === 'string' && rec.protocol.trim()
+            ? rec.protocol.trim()
+            : null,
+        download_client:
+          typeof rec.downloadClient === 'string' && rec.downloadClient.trim()
+            ? rec.downloadClient.trim()
+            : null,
+        quality,
+        messages: messages.slice(0, 4),
+      });
+    }
+
+    return { totalRecords, items };
+  }
+
+  private extractQueueFallbackTitle(rec: Record<string, unknown>): string {
+    const nestedKeys = ['movie', 'album', 'book', 'series', 'episode', 'artist', 'author'];
+    for (const key of nestedKeys) {
+      const nested = rec[key];
+      if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+        const title = (nested as Record<string, unknown>).title;
+        if (typeof title === 'string' && title.trim()) {
+          return title.trim();
+        }
+      }
+    }
+    return `Queue item #${String(rec.id ?? '?')}`;
+  }
+
+  async getActiveCommands(): Promise<ActivityTaskItem[]> {
+    try {
+      const data = await this.requestJson('GET', '/command');
+      if (!Array.isArray(data)) return [];
+      const active: ActivityTaskItem[] = [];
+      for (const raw of data) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+        const cmd = raw as Record<string, unknown>;
+        const status =
+          typeof cmd.status === 'string' ? cmd.status.trim().toLowerCase() : '';
+        if (status !== 'queued' && status !== 'started') continue;
+        active.push({
+          id: typeof cmd.id === 'number' ? cmd.id : active.length + 1,
+          name:
+            typeof cmd.name === 'string' && cmd.name.trim()
+              ? cmd.name.trim()
+              : typeof cmd.commandName === 'string' && cmd.commandName.trim()
+                ? cmd.commandName.trim()
+                : 'Task',
+          status,
+          started_at:
+            typeof cmd.started === 'string' && cmd.started.trim()
+              ? cmd.started.trim()
+              : typeof cmd.queued === 'string' && cmd.queued.trim()
+                ? cmd.queued.trim()
+                : null,
+          message:
+            typeof cmd.message === 'string' && cmd.message.trim()
+              ? cmd.message.trim()
+              : null,
+        });
+      }
+      return active.slice(0, 10);
+    } catch {
+      return [];
+    }
   }
 
   async postCommand(payload: Record<string, unknown>): Promise<CommandResult> {

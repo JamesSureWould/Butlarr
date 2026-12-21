@@ -247,3 +247,35 @@ export interface CycleResult {
   missing: PassSummary;
   cutoff: PassSummary;
 }
+
+export interface ActivityQueueItem {
+  id: number;
+  title: string;
+  status: string;
+  tracked_download_status: string | null;
+  tracked_download_state: string | null;
+  progress_percent: number | null;
+  size_bytes: number | null;
+  size_left_bytes: number | null;
+  time_left: string | null;
+  protocol: string | null;
+  download_client: string | null;
+  quality: string | null;
+  messages: string[];
+}
+
+export interface ActivityTaskItem {
+  id: number;
+  name: string;
+  status: string;
+  started_at: string | null;
+  message: string | null;
+}
+
+export interface InstanceActivityResponse {
+  instance_id: number;
+  total_queue_records: number;
+  queue_items: ActivityQueueItem[];
+  active_tasks: ActivityTaskItem[];
+  fetched_at: string;
+}

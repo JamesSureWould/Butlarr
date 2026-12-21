@@ -2,6 +2,7 @@ import type {
   AppSettings,
   DashboardData,
   Instance,
+  InstanceActivityResponse,
   InstanceFormPayload,
   LogEntry,
   LogLevel,
@@ -108,6 +109,9 @@ export const api = {
     apiRequest<RunInstanceResponse>(`/api/instances/${id}/dry-run`, {
       method: 'POST',
     }),
+
+  getInstanceActivity: (id: number) =>
+    apiRequest<InstanceActivityResponse>(`/api/instances/${id}/activity`),
 
   getHistory: (params: {
     instanceId?: string;

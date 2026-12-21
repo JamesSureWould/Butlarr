@@ -484,6 +484,51 @@ async function startServer(): Promise<void> {
     }
   });
 
+  // Live Activity (Queue items & active commands) for a saved instance
+  app.get('/api/instances/:id/activity', async (req: Request, res: Response) => {
+    const id = parseIdParam(String(req.params.id));
+    if (id === null) {
+      res.status(400).json({ error: 'Invalid instance ID.' });
+      return;
+    }
+
+    const inst = store.getInstance(id);
+    if (!inst) {
+      res.status(404).json({ error: 'Instance not found.' });
+      return;
+    }
+
+    logger.registerSecret(inst.api_key);
+    const settings = store.getSettings();
+    const client = createArrClient(inst, settings.request_timeout_seconds, logger);
+
+    try {
+      const [queueResult, activeTasks] = await Promise.all([
+        client.getQueueItems(25),
+        client.getActiveCommands(),
+      ]);
+
+      res.json({
+        instance_id: inst.id,
+        total_queue_records: queueResult.totalRecords,
+        queue_items: queueResult.items,
+        active_tasks: activeTasks,
+        fetched_at: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+      });
+    } catch (err) {
+      const message =
+        err instanceof ArrClientError || err instanceof Error
+          ? err.message
+          : 'Failed to load activity from *arr server';
+      logger.warning(
+        'instances',
+        `Activity fetch failed for "${inst.name}": ${message}`,
+        inst.id,
+      );
+      res.status(502).json({ error: message });
+    }
+  });
+
   // Toggle enabled / paused
   app.post('/api/instances/:id/toggle', (req: Request, res: Response) => {
     const id = parseIdParam(String(req.params.id));
