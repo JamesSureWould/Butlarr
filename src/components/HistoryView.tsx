@@ -147,7 +147,7 @@ export function HistoryView({ instances }: HistoryViewProps) {
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  {mode === '' ? 'All' : mode === 'missing' ? 'Missing' : 'Cutoff'}
+                  {mode === '' ? 'All' : mode === 'missing' ? 'Missing' : 'Upgrade'}
                 </button>
               ))}
             </div>
@@ -267,7 +267,7 @@ export function HistoryView({ instances }: HistoryViewProps) {
                               : 'text-amber-400'
                           }
                         >
-                          {entry.pass_type === 'missing' ? 'Missing' : 'Cutoff'}
+                          {entry.pass_type === 'missing' ? 'Missing' : 'Upgrade'}
                         </span>
                       </td>
                       <td className="py-3 px-4">

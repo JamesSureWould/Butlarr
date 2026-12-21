@@ -6,16 +6,17 @@ import {
   Plus,
   AlertTriangle,
   Pencil,
-  Clock,
   Activity,
   ChevronDown,
 } from 'lucide-react';
 import { api } from '../api';
 import { InfoTip } from './InfoTip';
 import {
+  APP_THEME_BY_TYPE,
   defaultSearchTargetForApp,
   formatSearchTargetLabel,
   type ActivityQueueItem,
+  type AppTheme,
   type DashboardData,
   type Instance,
   type InstanceActivityResponse,
@@ -119,6 +120,16 @@ function formatTimeOnly(iso: string | null): string {
   });
 }
 
+function formatShortClock(iso: string | null): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleTimeString(undefined, {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
 function formatBytes(bytes: number | null): string | null {
   if (bytes === null || !Number.isFinite(bytes) || bytes < 0) return null;
   if (bytes === 0) return '0 B';
@@ -132,41 +143,137 @@ function formatBytes(bytes: number | null): string | null {
   return `${value >= 100 || idx === 0 ? Math.round(value) : value.toFixed(1)} ${units[idx]}`;
 }
 
-function formatCountdown(
-  nextRunAt: string | null,
-  nowMs: number,
-  isRunning: boolean,
-): { text: string; isDue: boolean } {
-  if (isRunning) {
-    return { text: 'Running now...', isDue: false };
-  }
-  if (!nextRunAt) {
-    return { text: 'Scheduling...', isDue: false };
-  }
-  const targetMs = Date.parse(nextRunAt);
-  if (Number.isNaN(targetMs)) {
-    return { text: '—', isDue: false };
-  }
-  const diffSec = Math.ceil((targetMs - nowMs) / 1000);
-  if (diffSec <= 0) {
-    return { text: 'Due now...', isDue: true };
-  }
-  const days = Math.floor(diffSec / 86400);
-  const hours = Math.floor((diffSec % 86400) / 3600);
-  const minutes = Math.floor((diffSec % 3600) / 60);
-  const seconds = diffSec % 60;
+interface CountdownClockProps {
+  enabled: boolean;
+  isBusy: boolean;
+  nextRunAt: string | null;
+  intervalMinutes: number;
+  nowMs: number;
+  theme: AppTheme;
+}
 
-  const pad2 = (n: number) => String(n).padStart(2, '0');
-  if (days > 0) {
-    return { text: `${days}d ${pad2(hours)}h ${pad2(minutes)}m`, isDue: false };
+function CountdownClock({
+  enabled,
+  isBusy,
+  nextRunAt,
+  intervalMinutes,
+  nowMs,
+  theme,
+}: CountdownClockProps) {
+  const radius = 36;
+  const circumference = 2 * Math.PI * radius;
+
+  let primaryText = 'PAUSED';
+  let subText = `${intervalMinutes}m int`;
+  let progress = 0;
+  let strokeColor = '#334155';
+  let primaryClass = 'text-slate-400 text-[11px]';
+  let tooltip = `Paused — runs every ${intervalMinutes} minutes when enabled`;
+
+  if (isBusy) {
+    primaryText = 'RUN';
+    subText = 'active';
+    progress = 1;
+    strokeColor = '#fbbf24';
+    primaryClass = 'text-amber-300 text-xs';
+    tooltip = 'Hunt cycle is currently running';
+  } else if (enabled) {
+    const targetMs = nextRunAt ? Date.parse(nextRunAt) : Number.NaN;
+    if (Number.isNaN(targetMs)) {
+      primaryText = '...';
+      subText = 'sched';
+      progress = 0.25;
+      strokeColor = theme.clockStroke;
+      primaryClass = 'text-slate-300 text-xs';
+      tooltip = 'Scheduling next run';
+    } else {
+      const remainingMs = targetMs - nowMs;
+      const diffSec = Math.ceil(remainingMs / 1000);
+      const totalMs = Math.max(60_000, intervalMinutes * 60 * 1000);
+      const shortAt = formatShortClock(nextRunAt);
+      tooltip = `Next scheduled run at ${formatTimestamp(nextRunAt)}`;
+
+      if (diffSec <= 0) {
+        primaryText = 'DUE';
+        subText = 'soon';
+        progress = 0.04;
+        strokeColor = '#fbbf24';
+        primaryClass = 'text-amber-300 text-xs';
+      } else {
+        progress = Math.max(0.03, Math.min(1, remainingMs / totalMs));
+        strokeColor = theme.clockStroke;
+        primaryClass = 'text-slate-100 text-[13px]';
+        subText = shortAt || 'next';
+
+        const days = Math.floor(diffSec / 86400);
+        const hours = Math.floor((diffSec % 86400) / 3600);
+        const minutes = Math.floor((diffSec % 3600) / 60);
+        const seconds = diffSec % 60;
+        const pad2 = (n: number) => String(n).padStart(2, '0');
+
+        if (days > 0) {
+          primaryText = `${days}d ${pad2(hours)}h`;
+          primaryClass = 'text-slate-100 text-xs';
+        } else if (hours > 0) {
+          primaryText = `${hours}h ${pad2(minutes)}m`;
+          primaryClass = 'text-slate-100 text-xs';
+        } else {
+          primaryText = `${pad2(minutes)}:${pad2(seconds)}`;
+          primaryClass = 'text-slate-100 text-sm';
+        }
+      }
+    }
   }
-  if (hours > 0) {
-    return { text: `${hours}h ${pad2(minutes)}m ${pad2(seconds)}s`, isDue: false };
-  }
-  if (minutes > 0) {
-    return { text: `${minutes}m ${pad2(seconds)}s`, isDue: false };
-  }
-  return { text: `${seconds}s`, isDue: false };
+
+  const dashOffset = circumference * (1 - progress);
+
+  return (
+    <div
+      title={tooltip}
+      className="relative w-[84px] h-[84px] shrink-0 flex items-center justify-center select-none"
+    >
+      <svg
+        viewBox="0 0 84 84"
+        className="w-full h-full"
+        aria-hidden="true"
+      >
+        <circle
+          cx="42"
+          cy="42"
+          r={radius}
+          fill="#0b1019"
+          stroke="#1f293b"
+          strokeWidth="4.5"
+        />
+        {/* Subtle cardinal clock ticks */}
+        <line x1="42" y1="10.5" x2="42" y2="13.5" stroke="#28354d" strokeWidth="1.2" />
+        <line x1="73.5" y1="42" x2="70.5" y2="42" stroke="#28354d" strokeWidth="1.2" />
+        <line x1="42" y1="73.5" x2="42" y2="70.5" stroke="#28354d" strokeWidth="1.2" />
+        <line x1="10.5" y1="42" x2="13.5" y2="42" stroke="#28354d" strokeWidth="1.2" />
+        <circle
+          cx="42"
+          cy="42"
+          r={radius}
+          fill="none"
+          stroke={strokeColor}
+          strokeWidth="4.5"
+          strokeLinecap="round"
+          strokeDasharray={circumference}
+          strokeDashoffset={dashOffset}
+          transform="rotate(-90 42 42)"
+          className="transition-[stroke-dashoffset] duration-700 ease-linear"
+        />
+      </svg>
+      <div className="absolute inset-0 flex flex-col items-center justify-center text-center leading-tight px-2">
+        <span className={`font-mono tabular-nums font-semibold tracking-tight ${primaryClass}`}>
+          {primaryText}
+        </span>
+        <span className="mt-0.5 text-[10px] font-mono tabular-nums text-slate-400 truncate max-w-[60px]">
+          {subText}
+        </span>
+      </div>
+    </div>
+  );
 }
 
 function formatStatusLabel(status: string | null): { text: string; className: string } {
@@ -648,7 +755,7 @@ export function DashboardView({
             No *arr instances configured yet
           </h2>
           <p className="mt-2 text-sm text-slate-400 max-w-md mx-auto">
-            Connect Radarr, Sonarr, Lidarr, Readarr, or Whisparr to start scheduling gentle missing and cutoff-unmet media hunts. New instances always start paused.
+            Connect Radarr, Sonarr, Lidarr, Readarr, or Whisparr to start scheduling gentle missing and upgrade media hunts. New instances always start paused.
           </p>
           <button
             type="button"
@@ -669,29 +776,28 @@ export function DashboardView({
             const activity = activityById[inst.id];
             const isActivityOpen = Boolean(activity?.open);
             const effectiveDryRun = Boolean(settings?.global_dry_run || inst.dry_run);
+            const theme = APP_THEME_BY_TYPE[inst.app_type];
             const targetLabel = formatSearchTargetLabel(
               inst.app_type,
               inst.search_target ?? defaultSearchTargetForApp(inst.app_type),
             );
-            const countdown = inst.enabled
-              ? formatCountdown(inst.next_run_at, nowMs, isBusy)
-              : null;
-            const nextClock = inst.enabled ? formatTimeOnly(inst.next_run_at) : '';
             const activityCount =
               activity?.data?.total_queue_records ?? inst.last_queue_count;
 
             return (
               <article
                 key={inst.id}
-                className="rounded-lg bg-[#111722] border border-[#1f293b] p-5 flex flex-col gap-4"
+                className={`rounded-lg bg-[#111722] ${theme.subtleBg} border ${theme.cardBorder} p-5 flex flex-col gap-4 transition-colors`}
               >
                 <div className="flex items-start justify-between gap-4">
-                  <div className="min-w-0">
-                    <h2 className="text-base font-semibold text-slate-100 truncate">
+                  <div className="min-w-0 space-y-1.5">
+                    <h2 className={`text-base font-semibold truncate ${theme.accentText}`}>
                       {inst.name}
                     </h2>
-                    <div className="mt-1 flex items-center flex-wrap gap-x-2 gap-y-0.5 text-xs text-slate-400 font-mono">
-                      <span className="text-slate-300 uppercase">{inst.app_type}</span>
+                    <div className="flex items-center flex-wrap gap-x-2 gap-y-0.5 text-xs text-slate-400 font-mono">
+                      <span className={`uppercase font-medium ${theme.accentText}`}>
+                        {inst.app_type}
+                      </span>
                       <span aria-hidden="true">·</span>
                       <span>API {inst.api_version}</span>
                       {inst.detected_version && (
@@ -709,24 +815,37 @@ export function DashboardView({
                         </>
                       )}
                     </div>
+                    <div className="flex items-center flex-wrap gap-x-2 gap-y-0.5 text-xs font-medium">
+                      <span className={inst.enabled ? 'text-emerald-400' : 'text-slate-400'}>
+                        {inst.enabled ? 'Enabled' : 'Paused'}
+                      </span>
+                      <span aria-hidden="true" className="text-slate-600">
+                        ·
+                      </span>
+                      <span className={effectiveDryRun ? 'text-amber-400' : 'text-slate-400'}>
+                        {settings?.global_dry_run && !inst.dry_run
+                          ? 'Global Dry-Run'
+                          : inst.dry_run
+                            ? 'Dry-Run'
+                            : 'Live search'}
+                      </span>
+                      <span aria-hidden="true" className="text-slate-600">
+                        ·
+                      </span>
+                      <span className="font-mono tabular-nums text-slate-500 font-normal">
+                        Every {inst.interval_minutes}m
+                      </span>
+                    </div>
                   </div>
 
-                  <div className="text-right shrink-0 text-xs font-medium">
-                    <div className={inst.enabled ? 'text-emerald-400' : 'text-slate-400'}>
-                      {inst.enabled ? 'Enabled' : 'Paused'}
-                    </div>
-                    <div
-                      className={`mt-0.5 ${
-                        effectiveDryRun ? 'text-amber-400' : 'text-slate-500'
-                      }`}
-                    >
-                      {settings?.global_dry_run && !inst.dry_run
-                        ? 'Global Dry-Run'
-                        : inst.dry_run
-                          ? 'Dry-Run'
-                          : 'Live search'}
-                    </div>
-                  </div>
+                  <CountdownClock
+                    enabled={inst.enabled}
+                    isBusy={isBusy}
+                    nextRunAt={inst.next_run_at}
+                    intervalMinutes={inst.interval_minutes}
+                    nowMs={nowMs}
+                    theme={theme}
+                  />
                 </div>
 
                 {/* Hairline Metrics Row */}
@@ -762,45 +881,19 @@ export function DashboardView({
                       <span>Batch · Cooldown</span>
                       <InfoTip
                         label="Batch and cooldown"
-                        text="Items searched per cycle for missing (m) and cutoff upgrades (c), followed by the cooldown wait in days (d) before re-searching the same item."
+                        text="Items searched per cycle for missing (m) and upgrade (u) batches, followed by the cooldown wait in days (d) before re-searching the same item."
                       />
                     </div>
                     <div className="mt-1 text-sm font-mono tabular-nums font-medium text-slate-100">
-                      {inst.missing_batch_size}m/{inst.cutoff_batch_size}c · {inst.cooldown_days}d
+                      {inst.missing_batch_size}m/{inst.cutoff_batch_size}u · {inst.cooldown_days}d
                     </div>
                   </div>
                 </div>
 
-                {/* Schedule Countdown & Last Run */}
-                <div className="space-y-1.5 text-xs">
-                  <div className="flex items-center justify-between gap-2 text-slate-400 flex-wrap">
-                    <span className="inline-flex items-center gap-1.5">
-                      <Clock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                      {inst.enabled && countdown ? (
-                        <>
-                          <span>Next run in</span>
-                          <span
-                            className={`font-mono tabular-nums font-medium ${
-                              countdown.isDue || isBusy ? 'text-amber-300' : 'text-sky-400'
-                            }`}
-                          >
-                            {countdown.text}
-                          </span>
-                          {nextClock && !isBusy && !countdown.isDue && (
-                            <span className="font-mono tabular-nums text-slate-500">
-                              ({nextClock})
-                            </span>
-                          )}
-                        </>
-                      ) : (
-                        <span>
-                          Schedule:{' '}
-                          <span className="font-mono tabular-nums text-slate-300">
-                            Paused (every {inst.interval_minutes}m)
-                          </span>
-                        </span>
-                      )}
-                    </span>
+                {/* Last Run Summary */}
+                <div className="space-y-1 text-xs">
+                  <div className="flex items-center justify-between gap-2 text-slate-400">
+                    <span className="font-medium text-slate-400">Last cycle</span>
                     <span className={`font-medium ${statusInfo.className}`}>
                       {statusInfo.text}
                     </span>

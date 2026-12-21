@@ -3,6 +3,7 @@ import { Plug, Trash2, Pencil, Check, X, ArrowLeft } from 'lucide-react';
 import { api } from '../api';
 import { InfoTip } from './InfoTip';
 import {
+  APP_THEME_BY_TYPE,
   SEARCH_TARGET_OPTIONS_BY_APP,
   defaultSearchTargetForApp,
   formatSearchTargetLabel,
@@ -541,10 +542,10 @@ export function InstancesView({
 
             <label className="block space-y-1.5">
               <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-300">
-                Cutoff batch size
+                Upgrade batch size
                 <InfoTip
-                  label="Cutoff batch size"
-                  text="Maximum number of items already downloaded but below your quality profile cutoff to search for upgrades each cycle. Set to 0 to skip upgrade searches."
+                  label="Upgrade batch size"
+                  text="Maximum number of already-downloaded items below your quality profile cutoff to search for upgrades each cycle. Set to 0 to skip upgrade searches."
                 />
               </span>
               <input
@@ -751,6 +752,7 @@ export function InstancesView({
                 {instances.map((inst) => {
                   const rowTest = rowTestResults[inst.id];
                   const isConfirmingDelete = confirmDeleteId === inst.id;
+                  const theme = APP_THEME_BY_TYPE[inst.app_type];
                   const targetLabel = formatSearchTargetLabel(
                     inst.app_type,
                     inst.search_target ?? defaultSearchTargetForApp(inst.app_type),
@@ -762,9 +764,11 @@ export function InstancesView({
                       className="hover:bg-[#151d2b]/70 transition-colors align-top"
                     >
                       <td className="py-3.5 px-4">
-                        <div className="font-medium text-slate-100">{inst.name}</div>
+                        <div className={`font-semibold ${theme.accentText}`}>{inst.name}</div>
                         <div className="mt-0.5 text-xs font-mono text-slate-400">
-                          {inst.app_type.toUpperCase()} · {inst.api_version}
+                          <span className={theme.accentText}>{inst.app_type.toUpperCase()}</span>
+                          {' · '}
+                          {inst.api_version}
                           {inst.detected_version ? ` · v${inst.detected_version}` : ''}
                           {' · '}
                           <span className="text-slate-300">{targetLabel}</span>
@@ -784,7 +788,7 @@ export function InstancesView({
                           Every {inst.interval_minutes}m · {inst.selection_strategy}
                         </div>
                         <div className="text-slate-400 mt-0.5">
-                          Batch {inst.missing_batch_size}m/{inst.cutoff_batch_size}c · Queue &lt;{' '}
+                          Batch {inst.missing_batch_size}m/{inst.cutoff_batch_size}u · Queue &lt;{' '}
                           {inst.max_queue_size} · Cap {inst.hourly_search_cap}/h
                         </div>
                       </td>

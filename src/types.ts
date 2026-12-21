@@ -30,6 +30,46 @@ export type MediaType =
 export type SearchStatus = 'triggered' | 'dry_run' | 'failed';
 export type LogLevel = 'DEBUG' | 'INFO' | 'WARNING' | 'ERROR';
 
+export interface AppTheme {
+  accentText: string;
+  cardBorder: string;
+  clockStroke: string;
+  subtleBg: string;
+}
+
+export const APP_THEME_BY_TYPE: Record<AppType, AppTheme> = {
+  radarr: {
+    accentText: 'text-orange-400',
+    cardBorder: 'border-orange-500/30',
+    clockStroke: '#fb923c',
+    subtleBg: 'bg-orange-500/[0.03]',
+  },
+  sonarr: {
+    accentText: 'text-sky-400',
+    cardBorder: 'border-sky-500/30',
+    clockStroke: '#38bdf8',
+    subtleBg: 'bg-sky-500/[0.03]',
+  },
+  lidarr: {
+    accentText: 'text-emerald-400',
+    cardBorder: 'border-emerald-500/30',
+    clockStroke: '#34d399',
+    subtleBg: 'bg-emerald-500/[0.03]',
+  },
+  readarr: {
+    accentText: 'text-violet-400',
+    cardBorder: 'border-violet-500/30',
+    clockStroke: '#a78bfa',
+    subtleBg: 'bg-violet-500/[0.03]',
+  },
+  whisparr: {
+    accentText: 'text-pink-400',
+    cardBorder: 'border-pink-500/30',
+    clockStroke: '#f472b6',
+    subtleBg: 'bg-pink-500/[0.03]',
+  },
+};
+
 export interface SearchTargetOption {
   value: SearchTarget;
   label: string;
@@ -43,7 +83,7 @@ export const SEARCH_TARGET_OPTIONS_BY_APP: Record<AppType, SearchTargetOption[]>
       value: 'movie',
       label: 'Movies (MoviesSearch)',
       shortLabel: 'Movies',
-      hint: 'Searches for individual missing or cutoff-unmet movies.',
+      hint: 'Searches for individual missing or upgrade-eligible movies.',
     },
   ],
   sonarr: [
@@ -51,7 +91,7 @@ export const SEARCH_TARGET_OPTIONS_BY_APP: Record<AppType, SearchTargetOption[]>
       value: 'episode',
       label: 'Episodes (EpisodeSearch)',
       shortLabel: 'Episodes',
-      hint: 'Triggers a targeted search for each individual missing or cutoff episode.',
+      hint: 'Triggers a targeted search for each individual missing or upgrade-eligible episode.',
     },
     {
       value: 'season',
@@ -71,7 +111,7 @@ export const SEARCH_TARGET_OPTIONS_BY_APP: Record<AppType, SearchTargetOption[]>
       value: 'album',
       label: 'Missing Albums (AlbumSearch)',
       shortLabel: 'Albums',
-      hint: 'Searches for any wanted album that is missing tracks or below cutoff.',
+      hint: 'Searches for any wanted album that is missing tracks or eligible for a quality upgrade.',
     },
     {
       value: 'songs',
@@ -91,7 +131,7 @@ export const SEARCH_TARGET_OPTIONS_BY_APP: Record<AppType, SearchTargetOption[]>
       value: 'book',
       label: 'Books (BookSearch)',
       shortLabel: 'Books',
-      hint: 'Searches for individual missing or cutoff-unmet books.',
+      hint: 'Searches for individual missing or upgrade-eligible books.',
     },
     {
       value: 'author',
@@ -105,7 +145,7 @@ export const SEARCH_TARGET_OPTIONS_BY_APP: Record<AppType, SearchTargetOption[]>
       value: 'both',
       label: 'Movies & Scenes (Both)',
       shortLabel: 'Movies & scenes',
-      hint: 'Searches all missing or cutoff-unmet movies and scenes in your Whisparr library.',
+      hint: 'Searches all missing or upgrade-eligible movies and scenes in your Whisparr library.',
     },
     {
       value: 'scenes',
