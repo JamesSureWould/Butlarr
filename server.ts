@@ -663,17 +663,47 @@ async function startServer(): Promise<void> {
     );
   });
 
+  let shuttingDown = false;
   const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     logger.info('server', `Received ${signal}, shutting down gracefully...`);
     scheduler.stop();
+
+    const forceTimer = setTimeout(() => {
+      try {
+        store.close();
+      } catch {
+        // Ignore close errors during forced exit.
+      }
+      process.exit(0);
+    }, 5000);
+    forceTimer.unref();
+
     server.close(() => {
-      store.close();
+      clearTimeout(forceTimer);
+      try {
+        store.close();
+      } catch {
+        // Ignore close errors during shutdown.
+      }
       process.exit(0);
     });
   };
 
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('unhandledRejection', (reason) => {
+    const msg = reason instanceof Error ? reason.stack ?? reason.message : String(reason);
+    logger.error('server', `Unhandled promise rejection: ${msg}`);
+  });
+  process.on('uncaughtException', (err) => {
+    logger.error('server', `Uncaught exception: ${err.stack ?? err.message}`);
+    process.exit(1);
+  });
 }
 
-void startServer();
+void startServer().catch((err) => {
+  console.error('Fatal startup error:', err);
+  process.exit(1);
+});
