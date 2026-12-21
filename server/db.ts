@@ -240,10 +240,42 @@ export class DatabaseStore {
   constructor(dataDir: string) {
     const resolvedDir = path.resolve(dataDir);
     fs.mkdirSync(resolvedDir, { recursive: true });
+
+    try {
+      fs.accessSync(resolvedDir, fs.constants.R_OK | fs.constants.W_OK);
+    } catch {
+      const uid = typeof process.getuid === 'function' ? process.getuid() : 'unknown';
+      const gid = typeof process.getgid === 'function' ? process.getgid() : 'unknown';
+      throw new Error(
+        `SQLite data directory "${resolvedDir}" is not writable by uid=${uid} gid=${gid}. ` +
+          `Fix host permissions (e.g., chown -R ${uid}:${gid} <host-config-dir>) or set PUID/PGID.`,
+      );
+    }
+
     this.dbPath = path.join(resolvedDir, 'app.db');
+    if (fs.existsSync(this.dbPath)) {
+      const stat = fs.statSync(this.dbPath);
+      if (stat.isDirectory()) {
+        throw new Error(`Expected SQLite file at "${this.dbPath}", but found a directory.`);
+      }
+      try {
+        fs.accessSync(this.dbPath, fs.constants.R_OK | fs.constants.W_OK);
+      } catch {
+        const uid = typeof process.getuid === 'function' ? process.getuid() : 'unknown';
+        const gid = typeof process.getgid === 'function' ? process.getgid() : 'unknown';
+        throw new Error(
+          `SQLite file "${this.dbPath}" is not writable by uid=${uid} gid=${gid}.`,
+        );
+      }
+    }
+
     this.db = new Database(this.dbPath);
 
-    this.db.pragma('journal_mode = WAL');
+    try {
+      this.db.pragma('journal_mode = WAL');
+    } catch {
+      this.db.pragma('journal_mode = DELETE');
+    }
     this.db.pragma('synchronous = NORMAL');
     this.db.pragma('foreign_keys = ON');
     this.db.pragma('busy_timeout = 5000');
