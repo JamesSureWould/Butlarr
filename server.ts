@@ -27,7 +27,11 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT) || 3000;
+const parsedPort = Number(process.env.PORT);
+const PORT =
+  Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535
+    ? parsedPort
+    : 3000;
 const HOST = '0.0.0.0';
 const DATA_DIR = process.env.DATA_DIR || './data';
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';

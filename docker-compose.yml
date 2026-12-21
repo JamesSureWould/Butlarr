@@ -6,10 +6,10 @@ services:
     container_name: butlarr
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      - "${PORT:-8080}:${PORT:-8080}"
     environment:
       NODE_ENV: production
-      PORT: 3000
+      PORT: ${PORT:-8080}
       DATA_DIR: /config
       PUID: ${PUID:-1000}
       PGID: ${PGID:-1000}
@@ -32,7 +32,7 @@ services:
           "CMD",
           "node",
           "-e",
-          "fetch('http://localhost:3000/api/health').then((r) => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1));",
+          "fetch('http://127.0.0.1:' + (process.env.PORT || 8080) + '/api/health').then((r) => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1));",
         ]
       interval: 30s
       timeout: 5s
