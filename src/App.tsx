@@ -2,8 +2,8 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   LayoutDashboard,
   Server,
+  CalendarClock,
   History,
-  Terminal,
   Settings,
   Plus,
   Menu,
@@ -12,12 +12,12 @@ import {
 import { api } from './api';
 import { DashboardView } from './components/DashboardView';
 import { InstancesView } from './components/InstancesView';
-import { HistoryView } from './components/HistoryView';
-import { LogsView } from './components/LogsView';
+import { ScheduleView } from './components/ScheduleView';
+import { HistoryLogsView } from './components/HistoryLogsView';
 import { SettingsView } from './components/SettingsView';
 import type { DashboardData, Instance } from './types';
 
-type TabId = 'dashboard' | 'instances' | 'history' | 'logs' | 'settings';
+type TabId = 'dashboard' | 'instances' | 'schedule' | 'history' | 'settings';
 
 const NAV_ITEMS: { id: TabId; label: string; subtitle: string; icon: typeof LayoutDashboard }[] = [
   {
@@ -33,16 +33,16 @@ const NAV_ITEMS: { id: TabId; label: string; subtitle: string; icon: typeof Layo
     icon: Server,
   },
   {
-    id: 'history',
-    label: 'History & Cooldowns',
-    subtitle: 'Inspect triggered searches and reset individual or per-instance cooldowns.',
-    icon: History,
+    id: 'schedule',
+    label: 'Schedule',
+    subtitle: 'Set weekly quiet hours or temporary speed and search-order overrides while keeping your normal defaults.',
+    icon: CalendarClock,
   },
   {
-    id: 'logs',
-    label: 'Live Logs',
-    subtitle: 'Structured application logs persisted in SQLite with automatic API-key redaction.',
-    icon: Terminal,
+    id: 'history',
+    label: 'History & Logs',
+    subtitle: 'Inspect triggered searches, reset cooldowns, and monitor live application logs in one place.',
+    icon: History,
   },
   {
     id: 'settings',
@@ -253,9 +253,11 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'history' && <HistoryView instances={instances} />}
+          {activeTab === 'schedule' && (
+            <ScheduleView instances={instances} onChanged={loadDashboard} />
+          )}
 
-          {activeTab === 'logs' && <LogsView instances={instances} />}
+          {activeTab === 'history' && <HistoryLogsView instances={instances} />}
 
           {activeTab === 'settings' && (
             <SettingsView

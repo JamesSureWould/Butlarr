@@ -46,6 +46,8 @@ const DEFAULT_FORM: InstanceFormPayload = {
   hourly_search_cap: 20,
   monitored_only: true,
   skip_unreleased: true,
+  smart_season_min_episodes: 3,
+  smart_season_min_percent: 50,
 };
 
 function defaultVersionForApp(appType: AppType): ApiVersion {
@@ -73,6 +75,8 @@ function buildFormFromInstance(inst: Instance): InstanceFormPayload {
     hourly_search_cap: inst.hourly_search_cap,
     monitored_only: inst.monitored_only,
     skip_unreleased: inst.skip_unreleased,
+    smart_season_min_episodes: inst.smart_season_min_episodes ?? 3,
+    smart_season_min_percent: inst.smart_season_min_percent ?? 50,
   };
 }
 
@@ -637,6 +641,109 @@ export function InstancesView({
               />
             </label>
           </div>
+
+          {form.app_type === 'sonarr' && form.search_target === 'smart_backfill' && (
+            <div className="pt-4 border-t border-[#1f293b] space-y-3">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <h3 className="text-xs font-semibold text-sky-300">
+                  Smart Backfill Season Escalation
+                </h3>
+                <span className="text-xs text-slate-400">
+                  Applies to both Missing and Upgrade passes · Always starts at the earliest incomplete season (S01 → S02…)
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                <label className="block space-y-1.5">
+                  <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-300">
+                    Min episodes for SeasonSearch
+                    <InfoTip
+                      label="Minimum episodes for SeasonSearch"
+                      text="Escalate to a full SeasonSearch when the earliest incomplete season has at least this many missing or upgrade-eligible episodes. Set to 0 to disable the episode-count check."
+                    />
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={50}
+                    value={form.smart_season_min_episodes}
+                    onChange={(e) =>
+                      setForm((p) => ({
+                        ...p,
+                        smart_season_min_episodes: Math.max(
+                          0,
+                          Math.min(50, Number(e.target.value) || 0),
+                        ),
+                      }))
+                    }
+                    className="w-full rounded-md bg-[#0b1019] border border-[#28354d] px-3 py-2 text-sm font-mono tabular-nums text-slate-100 focus:outline-none focus:border-sky-400"
+                  />
+                </label>
+
+                <label className="block space-y-1.5">
+                  <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-300">
+                    Min season % for SeasonSearch
+                    <InfoTip
+                      label="Minimum season percentage for SeasonSearch"
+                      text="Escalate to a full SeasonSearch when at least this percentage of aired monitored episodes in the season are missing or upgrade-eligible. Set to 0 to disable the percentage check."
+                    />
+                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={form.smart_season_min_percent}
+                    onChange={(e) =>
+                      setForm((p) => ({
+                        ...p,
+                        smart_season_min_percent: Math.max(
+                          0,
+                          Math.min(100, Number(e.target.value) || 0),
+                        ),
+                      }))
+                    }
+                    className="w-full rounded-md bg-[#0b1019] border border-[#28354d] px-3 py-2 text-sm font-mono tabular-nums text-slate-100 focus:outline-none focus:border-sky-400"
+                  />
+                </label>
+
+                <div className="flex items-end pb-2 text-xs text-slate-400 leading-relaxed">
+                  {form.smart_season_min_episodes > 0 && form.smart_season_min_percent > 0 ? (
+                    <span>
+                      Escalates to <span className="font-mono text-slate-200">SeasonSearch</span> at{' '}
+                      <span className="font-mono tabular-nums text-sky-300">
+                        ≥{form.smart_season_min_episodes} eps
+                      </span>{' '}
+                      or{' '}
+                      <span className="font-mono tabular-nums text-sky-300">
+                        ≥{form.smart_season_min_percent}%
+                      </span>{' '}
+                      of season; otherwise runs <span className="font-mono text-slate-200">EpisodeSearch</span>.
+                    </span>
+                  ) : form.smart_season_min_episodes > 0 ? (
+                    <span>
+                      Escalates to <span className="font-mono text-slate-200">SeasonSearch</span> at{' '}
+                      <span className="font-mono tabular-nums text-sky-300">
+                        ≥{form.smart_season_min_episodes} eps
+                      </span>
+                      ; percentage check disabled.
+                    </span>
+                  ) : form.smart_season_min_percent > 0 ? (
+                    <span>
+                      Escalates to <span className="font-mono text-slate-200">SeasonSearch</span> at{' '}
+                      <span className="font-mono tabular-nums text-sky-300">
+                        ≥{form.smart_season_min_percent}%
+                      </span>{' '}
+                      of season; episode count check disabled.
+                    </span>
+                  ) : (
+                    <span>
+                      SeasonSearch escalation off — pivots to earliest incomplete season and searches episodes in order.
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
 
           <div className="flex items-center flex-wrap gap-6 pt-1">
             <label className="inline-flex items-center gap-2 text-sm text-slate-300 cursor-pointer">

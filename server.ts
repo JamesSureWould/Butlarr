@@ -7,6 +7,7 @@ import { DatabaseStore } from './server/db.ts';
 import { HuntingEngine } from './server/hunter.ts';
 import { AppLogger } from './server/logger.ts';
 import { HuntScheduler } from './server/scheduler.ts';
+import { evaluateInstanceSchedule } from './server/scheduleEvaluator.ts';
 import { maskApiKey, validateArrUrl } from './server/security.ts';
 import {
   ALLOWED_SEARCH_TARGETS_BY_APP,
@@ -22,6 +23,10 @@ import {
   type LogLevel,
   type PassType,
   type PublicInstance,
+  type ScheduleAction,
+  type ScheduleRule,
+  type ScheduleRuleCreateInput,
+  type ScheduleRuleUpdateInput,
   type SearchTarget,
   type SelectionStrategy,
   type SonarrSearchMode,
@@ -45,15 +50,51 @@ const logger = new AppLogger(store, process.env.LOG_LEVEL);
 const engine = new HuntingEngine(store, logger);
 const scheduler = new HuntScheduler(store, engine, logger);
 
-function toPublicInstance(inst: InstanceRecord): PublicInstance {
+function toPublicInstance(
+  inst: InstanceRecord,
+  enabledRules?: ScheduleRule[],
+): PublicInstance {
   const { api_key, ...rest } = inst;
+  const rules = enabledRules ?? store.listScheduleRules({ enabledOnly: true });
+  const evaluated = evaluateInstanceSchedule(inst, rules);
   return {
     ...rest,
     masked_api_key: maskApiKey(api_key),
     searches_last_hour: store.countSearchesLastHour(inst.id),
     next_run_at: scheduler.getNextRunIso(inst.id),
     is_running: engine.isRunning(inst.id),
+    active_schedule: evaluated.summary,
   };
+}
+
+function isScheduleAction(val: unknown): val is ScheduleAction {
+  return val === 'pause' || val === 'override';
+}
+
+function parseNullableNumber(val: unknown): number | null | undefined {
+  if (val === undefined) return undefined;
+  if (val === null || val === '') return null;
+  const num = Number(val);
+  return Number.isFinite(num) ? num : undefined;
+}
+
+function parseNullableBoolean(val: unknown): boolean | null | undefined {
+  if (val === undefined) return undefined;
+  if (val === null || val === '') return null;
+  if (typeof val === 'boolean') return val;
+  return undefined;
+}
+
+function parseDaysArray(val: unknown): number[] | null {
+  if (!Array.isArray(val)) return null;
+  const nums: number[] = [];
+  for (const item of val) {
+    const n = Number(item);
+    if (Number.isInteger(n) && n >= 0 && n <= 6) {
+      nums.push(n);
+    }
+  }
+  return nums;
 }
 
 function parseIdParam(raw: string): number | null {
@@ -134,7 +175,8 @@ async function startServer(): Promise<void> {
   // Dashboard snapshot
   app.get('/api/dashboard', (_req: Request, res: Response) => {
     const settings = store.getSettings();
-    const instances = store.listInstances().map(toPublicInstance);
+    const enabledRules = store.listScheduleRules({ enabledOnly: true });
+    const instances = store.listInstances().map((inst) => toPublicInstance(inst, enabledRules));
     const globalSearchesLastHour = store.countSearchesLastHour(null);
     res.json({
       settings,
@@ -186,7 +228,8 @@ async function startServer(): Promise<void> {
 
   // Instances CRUD
   app.get('/api/instances', (_req: Request, res: Response) => {
-    const instances = store.listInstances().map(toPublicInstance);
+    const enabledRules = store.listScheduleRules({ enabledOnly: true });
+    const instances = store.listInstances().map((inst) => toPublicInstance(inst, enabledRules));
     res.json({ instances });
   });
 
@@ -238,6 +281,8 @@ async function startServer(): Promise<void> {
       hourly_search_cap: parseOptionalNumber(body.hourly_search_cap),
       monitored_only: parseOptionalBoolean(body.monitored_only) ?? true,
       skip_unreleased: parseOptionalBoolean(body.skip_unreleased) ?? true,
+      smart_season_min_episodes: parseOptionalNumber(body.smart_season_min_episodes),
+      smart_season_min_percent: parseOptionalNumber(body.smart_season_min_percent),
     };
 
     try {
@@ -300,6 +345,8 @@ async function startServer(): Promise<void> {
     if (monitoredOnly !== undefined) patch.monitored_only = monitoredOnly;
     const skipUnreleased = parseOptionalBoolean(body.skip_unreleased);
     if (skipUnreleased !== undefined) patch.skip_unreleased = skipUnreleased;
+    patch.smart_season_min_episodes = parseOptionalNumber(body.smart_season_min_episodes);
+    patch.smart_season_min_percent = parseOptionalNumber(body.smart_season_min_percent);
 
     try {
       const updated = store.updateInstance(id, patch);
@@ -711,6 +758,231 @@ async function startServer(): Promise<void> {
     const deleted = store.clearLogs();
     logger.info('logs', `Cleared ${deleted} stored log entries`);
     res.json({ deleted });
+  });
+
+  // Weekly Schedule Rules
+  app.get('/api/schedules', (_req: Request, res: Response) => {
+    const rules = store.listScheduleRules();
+    const now = new Date();
+    const pad2 = (n: number) => String(n).padStart(2, '0');
+    const serverTimezone =
+      Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    res.json({
+      rules,
+      server_time_iso: now.toISOString(),
+      server_timezone: serverTimezone,
+      server_day_of_week: now.getDay(),
+      server_time_hhmm: `${pad2(now.getHours())}:${pad2(now.getMinutes())}`,
+    });
+  });
+
+  app.post('/api/schedules', (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    if (typeof body.name !== 'string' || !body.name.trim()) {
+      res.status(400).json({ error: 'Schedule rule name is required.' });
+      return;
+    }
+    if (!isScheduleAction(body.action)) {
+      res.status(400).json({ error: 'Action must be "pause" or "override".' });
+      return;
+    }
+    const days = parseDaysArray(body.days_of_week);
+    if (!days || days.length === 0) {
+      res.status(400).json({ error: 'Select at least one day of the week.' });
+      return;
+    }
+    if (typeof body.start_time !== 'string' || typeof body.end_time !== 'string') {
+      res.status(400).json({ error: 'Start time and end time are required.' });
+      return;
+    }
+
+    let instanceId: number | null = null;
+    if (body.instance_id !== undefined && body.instance_id !== null && body.instance_id !== '') {
+      const parsedInst = parseIdParam(String(body.instance_id));
+      if (parsedInst === null) {
+        res.status(400).json({ error: 'Invalid instance ID.' });
+        return;
+      }
+      instanceId = parsedInst;
+    }
+
+    let searchTarget: SearchTarget | null = null;
+    if (
+      body.search_target !== undefined &&
+      body.search_target !== null &&
+      body.search_target !== ''
+    ) {
+      if (!isAnySearchTarget(body.search_target)) {
+        res.status(400).json({ error: 'Invalid search_target value.' });
+        return;
+      }
+      searchTarget = body.search_target;
+    }
+
+    const input: ScheduleRuleCreateInput = {
+      name: body.name,
+      instance_id: instanceId,
+      enabled: parseOptionalBoolean(body.enabled) ?? true,
+      days_of_week: days,
+      start_time: body.start_time,
+      end_time: body.end_time,
+      action: body.action,
+      interval_minutes: parseNullableNumber(body.interval_minutes) ?? null,
+      selection_strategy: isSelectionStrategy(body.selection_strategy)
+        ? body.selection_strategy
+        : null,
+      search_target: searchTarget,
+      missing_batch_size: parseNullableNumber(body.missing_batch_size) ?? null,
+      cutoff_batch_size: parseNullableNumber(body.cutoff_batch_size) ?? null,
+      max_queue_size: parseNullableNumber(body.max_queue_size) ?? null,
+      hourly_search_cap: parseNullableNumber(body.hourly_search_cap) ?? null,
+      dry_run: parseNullableBoolean(body.dry_run) ?? null,
+    };
+
+    try {
+      const created = store.createScheduleRule(input);
+      scheduler.syncAllSchedules();
+      logger.info(
+        'scheduler',
+        `Created weekly schedule rule "${created.name}" (${created.action}, ${created.start_time}-${created.end_time})`,
+        created.instance_id,
+      );
+      res.status(201).json({ rule: created });
+    } catch (err) {
+      const { status, message } = formatSqliteError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.put('/api/schedules/:id', (req: Request, res: Response) => {
+    const id = parseIdParam(String(req.params.id));
+    if (id === null) {
+      res.status(400).json({ error: 'Invalid schedule rule ID.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const patch: ScheduleRuleUpdateInput = {};
+
+    if (typeof body.name === 'string') patch.name = body.name;
+    if (body.instance_id !== undefined) {
+      if (body.instance_id === null || body.instance_id === '') {
+        patch.instance_id = null;
+      } else {
+        const parsedInst = parseIdParam(String(body.instance_id));
+        if (parsedInst === null) {
+          res.status(400).json({ error: 'Invalid instance ID.' });
+          return;
+        }
+        patch.instance_id = parsedInst;
+      }
+    }
+
+    const enabled = parseOptionalBoolean(body.enabled);
+    if (enabled !== undefined) patch.enabled = enabled;
+    if (body.days_of_week !== undefined) {
+      const days = parseDaysArray(body.days_of_week);
+      if (!days || days.length === 0) {
+        res.status(400).json({ error: 'Select at least one day of the week.' });
+        return;
+      }
+      patch.days_of_week = days;
+    }
+    if (typeof body.start_time === 'string') patch.start_time = body.start_time;
+    if (typeof body.end_time === 'string') patch.end_time = body.end_time;
+    if (isScheduleAction(body.action)) patch.action = body.action;
+
+    const interval = parseNullableNumber(body.interval_minutes);
+    if (interval !== undefined) patch.interval_minutes = interval;
+    if (body.selection_strategy !== undefined) {
+      patch.selection_strategy = isSelectionStrategy(body.selection_strategy)
+        ? body.selection_strategy
+        : null;
+    }
+    if (body.search_target !== undefined) {
+      if (body.search_target === null || body.search_target === '') {
+        patch.search_target = null;
+      } else if (isAnySearchTarget(body.search_target)) {
+        patch.search_target = body.search_target;
+      } else {
+        res.status(400).json({ error: 'Invalid search_target value.' });
+        return;
+      }
+    }
+    const missingBatch = parseNullableNumber(body.missing_batch_size);
+    if (missingBatch !== undefined) patch.missing_batch_size = missingBatch;
+    const cutoffBatch = parseNullableNumber(body.cutoff_batch_size);
+    if (cutoffBatch !== undefined) patch.cutoff_batch_size = cutoffBatch;
+    const maxQueue = parseNullableNumber(body.max_queue_size);
+    if (maxQueue !== undefined) patch.max_queue_size = maxQueue;
+    const hourlyCap = parseNullableNumber(body.hourly_search_cap);
+    if (hourlyCap !== undefined) patch.hourly_search_cap = hourlyCap;
+    const dryRun = parseNullableBoolean(body.dry_run);
+    if (dryRun !== undefined) patch.dry_run = dryRun;
+
+    try {
+      const updated = store.updateScheduleRule(id, patch);
+      if (!updated) {
+        res.status(404).json({ error: 'Schedule rule not found.' });
+        return;
+      }
+      scheduler.syncAllSchedules();
+      logger.info(
+        'scheduler',
+        `Updated weekly schedule rule "${updated.name}" (${updated.action}, ${updated.start_time}-${updated.end_time})`,
+        updated.instance_id,
+      );
+      res.json({ rule: updated });
+    } catch (err) {
+      const { status, message } = formatSqliteError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/schedules/:id/toggle', (req: Request, res: Response) => {
+    const id = parseIdParam(String(req.params.id));
+    if (id === null) {
+      res.status(400).json({ error: 'Invalid schedule rule ID.' });
+      return;
+    }
+
+    const existing = store.getScheduleRule(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Schedule rule not found.' });
+      return;
+    }
+
+    const updated = store.updateScheduleRule(id, { enabled: !existing.enabled });
+    if (!updated) {
+      res.status(404).json({ error: 'Schedule rule not found.' });
+      return;
+    }
+    scheduler.syncAllSchedules();
+    logger.info(
+      'scheduler',
+      `Weekly schedule rule "${updated.name}" ${updated.enabled ? 'ENABLED' : 'DISABLED'}`,
+      updated.instance_id,
+    );
+    res.json({ rule: updated });
+  });
+
+  app.delete('/api/schedules/:id', (req: Request, res: Response) => {
+    const id = parseIdParam(String(req.params.id));
+    if (id === null) {
+      res.status(400).json({ error: 'Invalid schedule rule ID.' });
+      return;
+    }
+
+    const existing = store.getScheduleRule(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Schedule rule not found.' });
+      return;
+    }
+
+    store.deleteScheduleRule(id);
+    scheduler.syncAllSchedules();
+    logger.info('scheduler', `Deleted weekly schedule rule "${existing.name}"`, existing.instance_id);
+    res.json({ deleted: true, id });
   });
 
   // API 404 handler (prevent HTML fallback on unknown /api routes)

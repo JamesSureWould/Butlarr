@@ -149,6 +149,7 @@ interface CountdownClockProps {
   enabled: boolean;
   isBusy: boolean;
   isBlocked: boolean;
+  holdReason?: string;
   nextRunAt: string | null;
   intervalMinutes: number;
   nowMs: number;
@@ -159,6 +160,7 @@ function CountdownClock({
   enabled,
   isBusy,
   isBlocked,
+  holdReason,
   nextRunAt,
   intervalMinutes,
   nowMs,
@@ -196,7 +198,7 @@ function CountdownClock({
       const totalMs = Math.max(60_000, intervalMinutes * 60 * 1000);
       const shortAt = formatShortClock(nextRunAt);
       tooltip = isBlocked
-        ? `Held — next check at ${formatTimestamp(nextRunAt)}`
+        ? `Search held${holdReason ? `: ${holdReason}` : ''} — next check at ${formatTimestamp(nextRunAt)}`
         : `Next scheduled run at ${formatTimestamp(nextRunAt)}`;
 
       if (diffSec <= 0) {
@@ -290,23 +292,36 @@ function CompactNextRun({
   enabled,
   isBusy,
   isBlocked,
+  holdReason,
   nextRunAt,
   theme,
 }: {
   enabled: boolean;
   isBusy: boolean;
   isBlocked: boolean;
+  holdReason?: string;
   nextRunAt: string | null;
   theme: AppTheme;
 }) {
-  const fullTip = enabled && nextRunAt ? `Next run: ${formatTimestamp(nextRunAt)}` : undefined;
+  const fullTip =
+    enabled && nextRunAt
+      ? isBlocked
+        ? `Search held${holdReason ? `: ${holdReason}` : ''} — next check at ${formatTimestamp(nextRunAt)}`
+        : `Next run: ${formatTimestamp(nextRunAt)}`
+      : undefined;
   const clockLabel = enabled ? formatShortClock(nextRunAt) : '';
 
   return (
     <div title={fullTip} className="text-right shrink-0 space-y-0.5">
       <div className="inline-flex items-center justify-end gap-1 text-[11px] text-slate-500">
-        <Clock className="w-3 h-3" aria-hidden="true" />
-        <span>{isBlocked && enabled ? 'Next check' : 'Next run'}</span>
+        {isBlocked && enabled && !isBusy ? (
+          <AlertTriangle className="w-3 h-3 text-amber-400" aria-hidden="true" />
+        ) : (
+          <Clock className="w-3 h-3" aria-hidden="true" />
+        )}
+        <span className={isBlocked && enabled && !isBusy ? 'text-amber-400 font-medium' : ''}>
+          {isBlocked && enabled && !isBusy ? 'Held · Next' : 'Next run'}
+        </span>
       </div>
       <div
         className={`text-sm font-mono tabular-nums font-semibold ${
@@ -321,14 +336,12 @@ function CompactNextRun({
       >
         {isBusy ? 'Running...' : !enabled ? 'Paused' : clockLabel || 'Scheduling...'}
       </div>
-      {isBlocked && enabled && !isBusy && (
-        <div className="text-[11px] font-medium text-amber-400">Held</div>
-      )}
     </div>
   );
 }
 
 interface InstanceBlockState {
+  schedulePaused: boolean;
   queueFull: boolean;
   instanceCapHit: boolean;
   globalCapHit: boolean;
@@ -344,18 +357,37 @@ function getInstanceBlockState(
   globalSearchesLastHour: number,
   effectiveDryRun: boolean,
 ): InstanceBlockState {
+  const sched = inst.active_schedule;
+  const schedulePaused = Boolean(sched && sched.action === 'pause');
+  const effectiveMaxQueue =
+    sched && sched.action === 'override'
+      ? sched.effective_max_queue_size
+      : inst.max_queue_size;
+  const effectiveHourlyCap =
+    sched && sched.action === 'override'
+      ? sched.effective_hourly_search_cap
+      : inst.hourly_search_cap;
+  const effectiveMissing =
+    sched && sched.action === 'override'
+      ? sched.effective_missing_batch_size
+      : inst.missing_batch_size;
+  const effectiveCutoff =
+    sched && sched.action === 'override'
+      ? sched.effective_cutoff_batch_size
+      : inst.cutoff_batch_size;
+
   const queueFull =
-    (inst.max_queue_size > 0 &&
+    (effectiveMaxQueue > 0 &&
       inst.last_queue_count !== null &&
-      inst.last_queue_count >= inst.max_queue_size) ||
+      inst.last_queue_count >= effectiveMaxQueue) ||
     inst.last_run_status === 'skipped_queue';
 
   const instanceCapHit =
     !effectiveDryRun &&
-    ((inst.hourly_search_cap > 0 && inst.searches_last_hour >= inst.hourly_search_cap) ||
+    ((effectiveHourlyCap > 0 && inst.searches_last_hour >= effectiveHourlyCap) ||
       (inst.last_run_status === 'skipped_cap' &&
-        inst.hourly_search_cap > 0 &&
-        inst.searches_last_hour >= inst.hourly_search_cap));
+        effectiveHourlyCap > 0 &&
+        inst.searches_last_hour >= effectiveHourlyCap));
 
   const globalCapHit =
     !effectiveDryRun &&
@@ -365,20 +397,24 @@ function getInstanceBlockState(
         globalSearchesLastHour >= settings.global_hourly_cap,
     );
 
-  const zeroBatch = inst.missing_batch_size === 0 && inst.cutoff_batch_size === 0;
+  const zeroBatch = effectiveMissing === 0 && effectiveCutoff === 0;
   const lastError = inst.last_run_status === 'error';
 
   const reasons: string[] = [];
+  if (schedulePaused && sched) {
+    const until = sched.ends_at ? ` until ${formatShortClock(sched.ends_at)}` : '';
+    reasons.push(`Schedule "${sched.rule_name}"${until}`);
+  }
   if (queueFull) {
     reasons.push(
       inst.last_queue_count !== null
-        ? `Queue is full (${inst.last_queue_count}/${inst.max_queue_size})`
-        : `Queue gate reached (max ${inst.max_queue_size})`,
+        ? `Queue is full (${inst.last_queue_count}/${effectiveMaxQueue})`
+        : `Queue gate reached (max ${effectiveMaxQueue})`,
     );
   }
   if (instanceCapHit) {
     reasons.push(
-      `Hourly search limit reached (${inst.searches_last_hour}/${inst.hourly_search_cap})`,
+      `Hourly search limit reached (${inst.searches_last_hour}/${effectiveHourlyCap})`,
     );
   }
   if (globalCapHit && settings) {
@@ -391,6 +427,7 @@ function getInstanceBlockState(
   }
 
   return {
+    schedulePaused,
     queueFull,
     instanceCapHit,
     globalCapHit,
@@ -407,6 +444,8 @@ function formatStatusLabel(status: string | null): { text: string; className: st
       return { text: 'Completed', className: 'text-emerald-400' };
     case 'dry_run':
       return { text: 'Dry run', className: 'text-amber-400' };
+    case 'skipped_schedule':
+      return { text: 'Schedule paused', className: 'text-amber-400' };
     case 'skipped_queue':
       return { text: 'Queue gate paused', className: 'text-amber-400' };
     case 'skipped_cap':
@@ -928,7 +967,23 @@ export function DashboardView({
             const notice = cardNotice[inst.id];
             const activity = activityById[inst.id];
             const isActivityOpen = Boolean(activity?.open);
-            const effectiveDryRun = Boolean(settings?.global_dry_run || inst.dry_run);
+            const activeSched = inst.active_schedule;
+            const schedOverride =
+              activeSched && activeSched.action === 'override' ? activeSched : null;
+            const effectiveInterval =
+              schedOverride?.effective_interval_minutes ?? inst.interval_minutes;
+            const effectiveMaxQueue =
+              schedOverride?.effective_max_queue_size ?? inst.max_queue_size;
+            const effectiveHourlyCap =
+              schedOverride?.effective_hourly_search_cap ?? inst.hourly_search_cap;
+            const effectiveMissing =
+              schedOverride?.effective_missing_batch_size ?? inst.missing_batch_size;
+            const effectiveCutoff =
+              schedOverride?.effective_cutoff_batch_size ?? inst.cutoff_batch_size;
+            const instanceDryRun = schedOverride
+              ? schedOverride.effective_dry_run
+              : inst.dry_run;
+            const effectiveDryRun = Boolean(settings?.global_dry_run || instanceDryRun);
             const theme = APP_THEME_BY_TYPE[inst.app_type];
             const timerStyle = settings?.dashboard_timer_style ?? 'clock';
             const blockState = getInstanceBlockState(
@@ -937,10 +992,13 @@ export function DashboardView({
               data?.global_searches_last_hour ?? 0,
               effectiveDryRun,
             );
-            const targetLabel = formatSearchTargetLabel(
-              inst.app_type,
-              inst.search_target ?? defaultSearchTargetForApp(inst.app_type),
+            const baseTarget =
+              inst.search_target ?? defaultSearchTargetForApp(inst.app_type);
+            const effectiveTarget = schedOverride?.effective_search_target ?? baseTarget;
+            const isTargetOverridden = Boolean(
+              schedOverride && effectiveTarget !== baseTarget,
             );
+            const targetLabel = formatSearchTargetLabel(inst.app_type, effectiveTarget);
             const activityCount =
               activity?.data?.total_queue_records ?? inst.last_queue_count;
 
@@ -967,7 +1025,19 @@ export function DashboardView({
                         </>
                       )}
                       <span aria-hidden="true">·</span>
-                      <span className="text-slate-300">{targetLabel}</span>
+                      <span
+                        title={
+                          isTargetOverridden && schedOverride
+                            ? `Overridden by schedule "${schedOverride.rule_name}" (default: ${formatSearchTargetLabel(inst.app_type, baseTarget)})`
+                            : inst.app_type === 'sonarr' &&
+                                effectiveTarget === 'smart_backfill'
+                              ? `Smart Backfill: escalates to SeasonSearch at ≥${inst.smart_season_min_episodes} eps or ≥${inst.smart_season_min_percent}% of season`
+                              : undefined
+                        }
+                        className={isTargetOverridden ? 'text-sky-300' : 'text-slate-300'}
+                      >
+                        {targetLabel}
+                      </span>
                       {inst.app_type === 'whisparr' && (
                         <>
                           <span aria-hidden="true">·</span>
@@ -975,26 +1045,56 @@ export function DashboardView({
                         </>
                       )}
                     </div>
-                    <div className="flex items-center flex-wrap gap-x-2 gap-y-0.5 text-xs font-medium">
-                      <span className={inst.enabled ? 'text-emerald-400' : 'text-slate-400'}>
+                    <div className="flex items-center gap-x-2 text-xs font-medium whitespace-nowrap overflow-hidden">
+                      <span className={inst.enabled ? 'text-emerald-400 shrink-0' : 'text-slate-400 shrink-0'}>
                         {inst.enabled ? 'Enabled' : 'Paused'}
                       </span>
-                      <span aria-hidden="true" className="text-slate-600">
+                      <span aria-hidden="true" className="text-slate-600 shrink-0">
                         ·
                       </span>
-                      <span className={effectiveDryRun ? 'text-amber-400' : 'text-slate-400'}>
-                        {settings?.global_dry_run && !inst.dry_run
+                      <span className={`shrink-0 ${effectiveDryRun ? 'text-amber-400' : 'text-slate-400'}`}>
+                        {settings?.global_dry_run && !instanceDryRun
                           ? 'Global Dry-Run'
-                          : inst.dry_run
+                          : instanceDryRun
                             ? 'Dry-Run'
                             : 'Live search'}
                       </span>
-                      <span aria-hidden="true" className="text-slate-600">
+                      <span aria-hidden="true" className="text-slate-600 shrink-0">
                         ·
                       </span>
-                      <span className="font-mono tabular-nums text-slate-500 font-normal">
-                        Every {inst.interval_minutes}m
+                      <span
+                        title={
+                          schedOverride
+                            ? `Schedule override "${schedOverride.rule_name}": ${schedOverride.summary} (default: every ${inst.interval_minutes}m)`
+                            : undefined
+                        }
+                        className={`font-mono tabular-nums font-normal shrink-0 ${
+                          schedOverride ? 'text-sky-300' : 'text-slate-500'
+                        }`}
+                      >
+                        Every {effectiveInterval}m
                       </span>
+                      {activeSched && (
+                        <>
+                          <span aria-hidden="true" className="text-slate-600 shrink-0">
+                            ·
+                          </span>
+                          <span
+                            title={`Active schedule "${activeSched.rule_name}": ${activeSched.summary}${
+                              activeSched.ends_at
+                                ? ` (until ${formatShortClock(activeSched.ends_at)})`
+                                : ''
+                            }`}
+                            className={`truncate ${
+                              activeSched.action === 'pause'
+                                ? 'text-amber-400'
+                                : 'text-sky-400'
+                            }`}
+                          >
+                            {activeSched.rule_name}
+                          </span>
+                        </>
+                      )}
                     </div>
                   </div>
 
@@ -1003,6 +1103,7 @@ export function DashboardView({
                       enabled={inst.enabled}
                       isBusy={isBusy}
                       isBlocked={blockState.hasHold}
+                      holdReason={blockState.reasons.join(' · ')}
                       nextRunAt={inst.next_run_at}
                       theme={theme}
                     />
@@ -1011,8 +1112,9 @@ export function DashboardView({
                       enabled={inst.enabled}
                       isBusy={isBusy}
                       isBlocked={blockState.hasHold}
+                      holdReason={blockState.reasons.join(' · ')}
                       nextRunAt={inst.next_run_at}
-                      intervalMinutes={inst.interval_minutes}
+                      intervalMinutes={effectiveInterval}
                       nowMs={nowMs}
                       theme={theme}
                     />
@@ -1022,54 +1124,82 @@ export function DashboardView({
                 {/* Hairline Metrics Row */}
                 <div className="grid grid-cols-3 gap-3 py-3 border-y border-[#1f293b]">
                   <div
+                    title={
+                      blockState.queueFull
+                        ? `Search held: ${
+                            inst.last_queue_count !== null
+                              ? `Queue is full (${inst.last_queue_count}/${effectiveMaxQueue})`
+                              : `Queue gate reached (max ${effectiveMaxQueue})`
+                          }`
+                        : undefined
+                    }
                     className={
                       blockState.queueFull
-                        ? 'rounded-md bg-amber-500/10 border border-amber-500/35 px-2.5 py-1.5 -my-1.5 -ml-2'
-                        : ''
+                        ? 'rounded-md bg-amber-500/10 border border-amber-500/35 px-2.5 py-1.5 -my-1.5 -ml-2 min-w-0'
+                        : 'min-w-0'
                     }
                   >
                     <div
-                      className={`inline-flex items-center gap-1 text-xs ${
+                      className={`inline-flex items-center gap-1 text-xs whitespace-nowrap ${
                         blockState.queueFull ? 'text-amber-300 font-medium' : 'text-slate-400'
                       }`}
                     >
+                      {blockState.queueFull && (
+                        <AlertTriangle
+                          className="w-3.5 h-3.5 text-amber-400 shrink-0"
+                          aria-hidden="true"
+                        />
+                      )}
                       <span>Queue gate</span>
                       <InfoTip
                         label="Queue gate"
-                        text="Active download queue items / max allowed. If the queue reaches the limit, Butlarr skips searching until downloads clear."
+                        text="Active download queue items / max allowed. If the queue reaches the limit, Butlarr holds searching until downloads clear."
                       />
                     </div>
                     <div
-                      className={`mt-1 text-sm font-mono tabular-nums font-medium flex items-baseline gap-1.5 flex-wrap ${
+                      className={`mt-1 text-sm font-mono tabular-nums font-medium flex items-baseline gap-1.5 whitespace-nowrap ${
                         blockState.queueFull ? 'text-amber-400' : 'text-slate-100'
                       }`}
                     >
                       <span>
                         {inst.last_queue_count !== null ? inst.last_queue_count : '—'} /{' '}
-                        {inst.max_queue_size}
+                        {effectiveMaxQueue}
                       </span>
                       {blockState.queueFull && (
                         <span className="text-[10px] font-sans font-semibold uppercase tracking-wider text-amber-300">
-                          Full
+                          Full · Held
                         </span>
                       )}
                     </div>
                   </div>
 
                   <div
+                    title={
+                      blockState.instanceCapHit
+                        ? `Search held: Hourly search limit reached (${inst.searches_last_hour}/${effectiveHourlyCap})`
+                        : blockState.globalCapHit && settings
+                          ? `Search held: Global hourly limit reached (${data?.global_searches_last_hour ?? 0}/${settings.global_hourly_cap})`
+                          : undefined
+                    }
                     className={
                       blockState.instanceCapHit || blockState.globalCapHit
-                        ? 'rounded-md bg-amber-500/10 border border-amber-500/35 px-2.5 py-1.5 -my-1.5'
-                        : ''
+                        ? 'rounded-md bg-amber-500/10 border border-amber-500/35 px-2.5 py-1.5 -my-1.5 min-w-0'
+                        : 'min-w-0'
                     }
                   >
                     <div
-                      className={`inline-flex items-center gap-1 text-xs ${
+                      className={`inline-flex items-center gap-1 text-xs whitespace-nowrap ${
                         blockState.instanceCapHit || blockState.globalCapHit
                           ? 'text-amber-300 font-medium'
                           : 'text-slate-400'
                       }`}
                     >
+                      {(blockState.instanceCapHit || blockState.globalCapHit) && (
+                        <AlertTriangle
+                          className="w-3.5 h-3.5 text-amber-400 shrink-0"
+                          aria-hidden="true"
+                        />
+                      )}
                       <span>Searches (1h)</span>
                       <InfoTip
                         label="Searches in last hour"
@@ -1077,7 +1207,7 @@ export function DashboardView({
                       />
                     </div>
                     <div
-                      className={`mt-1 text-sm font-mono tabular-nums font-medium flex items-baseline gap-1.5 flex-wrap ${
+                      className={`mt-1 text-sm font-mono tabular-nums font-medium flex items-baseline gap-1.5 whitespace-nowrap ${
                         blockState.instanceCapHit || blockState.globalCapHit
                           ? 'text-amber-400'
                           : 'text-slate-100'
@@ -1085,28 +1215,41 @@ export function DashboardView({
                     >
                       <span>
                         {inst.searches_last_hour} /{' '}
-                        {inst.hourly_search_cap > 0 ? inst.hourly_search_cap : '∞'}
+                        {effectiveHourlyCap > 0 ? effectiveHourlyCap : '∞'}
                       </span>
                       {(blockState.instanceCapHit || blockState.globalCapHit) && (
                         <span className="text-[10px] font-sans font-semibold uppercase tracking-wider text-amber-300">
-                          {blockState.instanceCapHit ? 'At limit' : 'Global cap'}
+                          {blockState.instanceCapHit ? 'Limit · Held' : 'Global · Held'}
                         </span>
                       )}
                     </div>
                   </div>
 
                   <div
+                    title={
+                      blockState.zeroBatch
+                        ? 'Search held: Missing & upgrade batch sizes are both set to 0'
+                        : schedOverride
+                          ? `Schedule override active: ${schedOverride.summary}`
+                          : undefined
+                    }
                     className={
                       blockState.zeroBatch
-                        ? 'rounded-md bg-amber-500/10 border border-amber-500/35 px-2.5 py-1.5 -my-1.5 -mr-2'
-                        : ''
+                        ? 'rounded-md bg-amber-500/10 border border-amber-500/35 px-2.5 py-1.5 -my-1.5 -mr-2 min-w-0'
+                        : 'min-w-0'
                     }
                   >
                     <div
-                      className={`inline-flex items-center gap-1 text-xs ${
+                      className={`inline-flex items-center gap-1 text-xs whitespace-nowrap ${
                         blockState.zeroBatch ? 'text-amber-300 font-medium' : 'text-slate-400'
                       }`}
                     >
+                      {blockState.zeroBatch && (
+                        <AlertTriangle
+                          className="w-3.5 h-3.5 text-amber-400 shrink-0"
+                          aria-hidden="true"
+                        />
+                      )}
                       <span>Batch · Cooldown</span>
                       <InfoTip
                         label="Batch and cooldown"
@@ -1114,52 +1257,54 @@ export function DashboardView({
                       />
                     </div>
                     <div
-                      className={`mt-1 text-sm font-mono tabular-nums font-medium flex items-baseline gap-1.5 flex-wrap ${
+                      className={`mt-1 text-sm font-mono tabular-nums font-medium flex items-baseline gap-1.5 whitespace-nowrap ${
                         blockState.zeroBatch ? 'text-amber-400' : 'text-slate-100'
                       }`}
                     >
                       <span>
-                        {inst.missing_batch_size}m/{inst.cutoff_batch_size}u · {inst.cooldown_days}d
+                        {effectiveMissing}m/{effectiveCutoff}u · {inst.cooldown_days}d
                       </span>
                       {blockState.zeroBatch && (
                         <span className="text-[10px] font-sans font-semibold uppercase tracking-wider text-amber-300">
-                          Off
+                          Off · Held
                         </span>
                       )}
                     </div>
                   </div>
                 </div>
 
-                {/* Clear Blocked / Held Callout */}
-                {blockState.hasHold && (
-                  <div className="rounded-md border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200 flex items-start gap-2">
-                    <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
-                    <div>
-                      <span className="font-semibold text-amber-300">Search held: </span>
-                      <span>{blockState.reasons.join(' · ')}</span>
-                    </div>
-                  </div>
-                )}
-
-                {!blockState.hasHold && blockState.lastError && (
-                  <div className="rounded-md border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200 flex items-start gap-2">
-                    <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
-                    <div>
-                      <span className="font-semibold text-rose-300">Last cycle failed: </span>
-                      <span>{inst.last_run_message ?? 'Unable to reach *arr server.'}</span>
-                    </div>
-                  </div>
-                )}
-
                 {/* Last Run Summary */}
-                <div className="space-y-1 text-xs">
+                <div className="space-y-1 text-xs min-w-0">
                   <div className="flex items-center justify-between gap-2 text-slate-400">
-                    <span className="font-medium text-slate-400">Last cycle</span>
-                    <span className={`font-medium ${statusInfo.className}`}>
-                      {statusInfo.text}
-                    </span>
+                    <span className="font-medium text-slate-400 shrink-0">Last cycle</span>
+                    {blockState.hasHold ? (
+                      <span
+                        title={`Search held: ${blockState.reasons.join(' · ')}`}
+                        className="inline-flex items-center gap-1 font-medium text-amber-400 min-w-0"
+                      >
+                        <AlertTriangle className="w-3 h-3 shrink-0" aria-hidden="true" />
+                        <span className="truncate">Search held · {blockState.reasons[0]}</span>
+                      </span>
+                    ) : blockState.lastError ? (
+                      <span
+                        title={inst.last_run_message ?? 'Last cycle failed'}
+                        className="inline-flex items-center gap-1 font-medium text-rose-400 shrink-0"
+                      >
+                        <AlertTriangle className="w-3 h-3 shrink-0" aria-hidden="true" />
+                        <span>{statusInfo.text}</span>
+                      </span>
+                    ) : (
+                      <span className={`font-medium shrink-0 ${statusInfo.className}`}>
+                        {statusInfo.text}
+                      </span>
+                    )}
                   </div>
-                  <p className="text-slate-300 leading-relaxed">
+                  <p
+                    title={`${inst.last_run_message ?? 'No hunt cycles recorded yet.'}${
+                      inst.last_run_at ? ` (${formatTimestamp(inst.last_run_at)})` : ''
+                    }`}
+                    className="text-slate-300 leading-relaxed truncate"
+                  >
                     {inst.last_run_message ?? 'No hunt cycles recorded yet.'}
                     {inst.last_run_at && (
                       <span className="ml-2 font-mono tabular-nums text-slate-500">

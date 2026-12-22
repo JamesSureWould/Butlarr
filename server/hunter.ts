@@ -1,6 +1,7 @@
 import { ArrClientError, createArrClient, type BaseArrClient } from './arrClient.ts';
 import { utcNowIso, type DatabaseStore } from './db.ts';
 import type { AppLogger } from './logger.ts';
+import { evaluateInstanceSchedule } from './scheduleEvaluator.ts';
 import type {
   CycleResult,
   InstanceRecord,
@@ -15,6 +16,7 @@ function expectedMediaType(instance: InstanceRecord): MediaType | null {
     case 'radarr':
       return 'movie';
     case 'sonarr':
+      if (instance.search_target === 'smart_backfill') return null;
       if (instance.search_target === 'series') return 'series';
       if (instance.search_target === 'season' || instance.sonarr_search_mode === 'season') {
         return 'season';
@@ -108,8 +110,8 @@ export class HuntingEngine {
     instanceId: number,
     options: { forceDryRun: boolean; manual: boolean },
   ): Promise<CycleResult> {
-    const instance = this.store.getInstance(instanceId);
-    if (!instance) {
+    const rawInstance = this.store.getInstance(instanceId);
+    if (!rawInstance) {
       return {
         instance_id: instanceId,
         instance_name: `Instance #${instanceId}`,
@@ -122,8 +124,15 @@ export class HuntingEngine {
       };
     }
 
-    this.logger.registerSecret(instance.api_key);
+    this.logger.registerSecret(rawInstance.api_key);
     const settings = this.store.getSettings();
+    const enabledRules = this.store.listScheduleRules({
+      enabledOnly: true,
+      instanceId: rawInstance.id,
+    });
+    const evaluatedSchedule = evaluateInstanceSchedule(rawInstance, enabledRules);
+    const instance = evaluatedSchedule.effectiveInstance;
+
     const effectiveDryRun =
       options.forceDryRun || settings.global_dry_run || instance.dry_run;
 
@@ -140,10 +149,27 @@ export class HuntingEngine {
       };
     }
 
+    if (!options.manual && evaluatedSchedule.paused) {
+      return {
+        instance_id: instance.id,
+        instance_name: instance.name,
+        status: 'skipped_schedule',
+        message: `Paused by schedule "${evaluatedSchedule.rule?.name ?? 'rule'}"`,
+        is_dry_run: effectiveDryRun,
+        queue_count: instance.last_queue_count,
+        missing: emptyPassSummary('missing'),
+        cutoff: emptyPassSummary('cutoff'),
+      };
+    }
+
     const modeTag = effectiveDryRun ? '[DRY RUN] ' : '';
+    const scheduleTag =
+      evaluatedSchedule.rule && evaluatedSchedule.rule.action === 'override'
+        ? ` [Schedule: ${evaluatedSchedule.rule.name}]`
+        : '';
     this.logger.info(
       'hunter',
-      `${modeTag}Starting hunt cycle for ${instance.name} (${instance.app_type}/${instance.api_version})`,
+      `${modeTag}Starting hunt cycle for ${instance.name} (${instance.app_type}/${instance.api_version})${scheduleTag}`,
       instance.id,
     );
 

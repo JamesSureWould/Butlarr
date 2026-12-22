@@ -7,6 +7,7 @@ export type SearchTarget =
   | 'episode'
   | 'season'
   | 'series'
+  | 'smart_backfill'
   | 'album'
   | 'songs'
   | 'artist'
@@ -70,7 +71,7 @@ export const DEFAULT_SEARCH_TARGET_BY_APP: Record<AppType, SearchTarget> = {
 
 export const ALLOWED_SEARCH_TARGETS_BY_APP: Record<AppType, readonly SearchTarget[]> = {
   radarr: ['movie'],
-  sonarr: ['episode', 'season', 'series'],
+  sonarr: ['smart_backfill', 'episode', 'season', 'series'],
   lidarr: ['album', 'songs', 'artist'],
   chaptarr: ['book', 'ebooks', 'audiobooks', 'author'],
   readarr: ['book', 'author'],
@@ -109,6 +110,8 @@ export interface InstanceRecord {
   hourly_search_cap: number;
   monitored_only: boolean;
   skip_unreleased: boolean;
+  smart_season_min_episodes: number;
+  smart_season_min_percent: number;
   detected_version: string | null;
   last_queue_count: number | null;
   last_run_at: string | null;
@@ -118,11 +121,72 @@ export interface InstanceRecord {
   updated_at: string;
 }
 
+export type ScheduleAction = 'pause' | 'override';
+
+export interface ScheduleRule {
+  id: number;
+  name: string;
+  instance_id: number | null;
+  instance_name: string | null;
+  enabled: boolean;
+  days_of_week: number[]; // 0=Sun .. 6=Sat
+  start_time: string; // HH:MM (24h)
+  end_time: string; // HH:MM (24h)
+  action: ScheduleAction;
+  interval_minutes: number | null;
+  selection_strategy: SelectionStrategy | null;
+  search_target: SearchTarget | null;
+  missing_batch_size: number | null;
+  cutoff_batch_size: number | null;
+  max_queue_size: number | null;
+  hourly_search_cap: number | null;
+  dry_run: boolean | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ScheduleRuleCreateInput {
+  name: string;
+  instance_id?: number | null;
+  enabled?: boolean;
+  days_of_week: number[];
+  start_time: string;
+  end_time: string;
+  action: ScheduleAction;
+  interval_minutes?: number | null;
+  selection_strategy?: SelectionStrategy | null;
+  search_target?: SearchTarget | null;
+  missing_batch_size?: number | null;
+  cutoff_batch_size?: number | null;
+  max_queue_size?: number | null;
+  hourly_search_cap?: number | null;
+  dry_run?: boolean | null;
+}
+
+export type ScheduleRuleUpdateInput = Partial<ScheduleRuleCreateInput>;
+
+export interface ActiveScheduleSummary {
+  rule_id: number;
+  rule_name: string;
+  action: ScheduleAction;
+  ends_at: string | null;
+  summary: string;
+  effective_interval_minutes: number;
+  effective_selection_strategy: SelectionStrategy;
+  effective_search_target: SearchTarget;
+  effective_missing_batch_size: number;
+  effective_cutoff_batch_size: number;
+  effective_max_queue_size: number;
+  effective_hourly_search_cap: number;
+  effective_dry_run: boolean;
+}
+
 export interface PublicInstance extends Omit<InstanceRecord, 'api_key'> {
   masked_api_key: string;
   searches_last_hour: number;
   next_run_at: string | null;
   is_running: boolean;
+  active_schedule: ActiveScheduleSummary | null;
 }
 
 export interface InstanceCreateInput {
@@ -145,6 +209,8 @@ export interface InstanceCreateInput {
   hourly_search_cap?: number;
   monitored_only?: boolean;
   skip_unreleased?: boolean;
+  smart_season_min_episodes?: number;
+  smart_season_min_percent?: number;
 }
 
 export interface InstanceUpdateInput {
@@ -167,6 +233,8 @@ export interface InstanceUpdateInput {
   hourly_search_cap?: number;
   monitored_only?: boolean;
   skip_unreleased?: boolean;
+  smart_season_min_episodes?: number;
+  smart_season_min_percent?: number;
 }
 
 export interface SearchHistoryCreateInput {

@@ -863,16 +863,22 @@ export class SonarrClient extends BaseArrClient {
   readonly appType: AppType = 'sonarr';
   readonly defaultApiVersion: ApiVersion = 'v3';
   readonly defaultSortKey = 'airDateUtc';
-  private readonly searchTarget: 'episode' | 'season' | 'series';
+  private readonly searchTarget: 'smart_backfill' | 'episode' | 'season' | 'series';
+  private readonly smartSeasonMinEpisodes: number;
+  private readonly smartSeasonMinPercent: number;
+  private readonly seriesEpisodesCache = new Map<number, Record<string, unknown>[]>();
 
   constructor(
     config: BaseClientConfig & {
       searchMode?: SonarrSearchMode;
       searchTarget?: SearchTarget;
+      smartSeasonMinEpisodes?: number;
+      smartSeasonMinPercent?: number;
     },
   ) {
     super(config, 'v3');
     if (
+      config.searchTarget === 'smart_backfill' ||
       config.searchTarget === 'episode' ||
       config.searchTarget === 'season' ||
       config.searchTarget === 'series'
@@ -881,6 +887,48 @@ export class SonarrClient extends BaseArrClient {
     } else {
       this.searchTarget = config.searchMode ?? 'episode';
     }
+    this.smartSeasonMinEpisodes = Math.max(
+      0,
+      Math.min(50, Math.floor(config.smartSeasonMinEpisodes ?? 3)),
+    );
+    this.smartSeasonMinPercent = Math.max(
+      0,
+      Math.min(100, Math.floor(config.smartSeasonMinPercent ?? 50)),
+    );
+  }
+
+  private buildEpisodeItem(
+    ep: Record<string, unknown>,
+    fallbackSeriesTitle?: string,
+  ): MediaItem | null {
+    const epId = ep.id;
+    if (typeof epId !== 'number') return null;
+    const series =
+      ep.series && typeof ep.series === 'object'
+        ? (ep.series as Record<string, unknown>)
+        : {};
+    const seriesTitle =
+      typeof series.title === 'string' && series.title.trim()
+        ? series.title.trim()
+        : fallbackSeriesTitle && fallbackSeriesTitle.trim()
+          ? fallbackSeriesTitle.trim()
+          : `Series #${String(ep.seriesId ?? '?')}`;
+    const seasonNum = typeof ep.seasonNumber === 'number' ? ep.seasonNumber : 0;
+    const epNum = typeof ep.episodeNumber === 'number' ? ep.episodeNumber : 0;
+    const epTitle = typeof ep.title === 'string' ? ep.title.trim() : '';
+
+    const code = `S${String(seasonNum).padStart(2, '0')}E${String(epNum).padStart(2, '0')}`;
+    const label = epTitle ? `${seriesTitle} - ${code} - ${epTitle}` : `${seriesTitle} - ${code}`;
+
+    return {
+      externalId: String(epId),
+      mediaType: 'episode',
+      title: label,
+      sortDate: parseIsoTimestamp(ep.airDateUtc ?? ep.airDate),
+      rawId: epId,
+      parentId: typeof ep.seriesId === 'number' ? String(ep.seriesId) : null,
+      seasonNumber: seasonNum,
+    };
   }
 
   private parseRecords(records: Record<string, unknown>[]): MediaItem[] {
@@ -962,32 +1010,8 @@ export class SonarrClient extends BaseArrClient {
 
     const items: MediaItem[] = [];
     for (const ep of records) {
-      const epId = ep.id;
-      if (typeof epId !== 'number') continue;
-      const series =
-        ep.series && typeof ep.series === 'object'
-          ? (ep.series as Record<string, unknown>)
-          : {};
-      const seriesTitle =
-        typeof series.title === 'string' && series.title.trim()
-          ? series.title.trim()
-          : `Series #${String(ep.seriesId ?? '?')}`;
-      const seasonNum = typeof ep.seasonNumber === 'number' ? ep.seasonNumber : 0;
-      const epNum = typeof ep.episodeNumber === 'number' ? ep.episodeNumber : 0;
-      const epTitle = typeof ep.title === 'string' ? ep.title.trim() : '';
-
-      const code = `S${String(seasonNum).padStart(2, '0')}E${String(epNum).padStart(2, '0')}`;
-      const label = epTitle ? `${seriesTitle} - ${code} - ${epTitle}` : `${seriesTitle} - ${code}`;
-
-      items.push({
-        externalId: String(epId),
-        mediaType: 'episode',
-        title: label,
-        sortDate: parseIsoTimestamp(ep.airDateUtc ?? ep.airDate),
-        rawId: epId,
-        parentId: typeof ep.seriesId === 'number' ? String(ep.seriesId) : null,
-        seasonNumber: seasonNum,
-      });
+      const item = this.buildEpisodeItem(ep);
+      if (item) items.push(item);
     }
     return items;
   }
@@ -998,7 +1022,374 @@ export class SonarrClient extends BaseArrClient {
     return params;
   }
 
+  private async getSeriesEpisodes(seriesId: number): Promise<Record<string, unknown>[]> {
+    const cached = this.seriesEpisodesCache.get(seriesId);
+    if (cached) return cached;
+
+    const data = await this.requestJson('GET', '/episode', {
+      params: { seriesId, includeEpisodeFile: 'true' },
+    });
+    if (!Array.isArray(data)) {
+      throw new ArrApiError(
+        `Expected episode array from sonarr /episode?seriesId=${seriesId}`,
+        null,
+        '/episode',
+      );
+    }
+    const episodes = data.filter(
+      (item): item is Record<string, unknown> =>
+        Boolean(item) && typeof item === 'object' && !Array.isArray(item),
+    );
+    this.seriesEpisodesCache.set(seriesId, episodes);
+    return episodes;
+  }
+
+  private async collectRawWantedSeedRecords(
+    endpoint: string,
+    options: WantedQueryOptions,
+    desiredRecords: number,
+  ): Promise<Record<string, unknown>[]> {
+    const pageSize = 50;
+    const maxPages = 8;
+    const extraParams = this.wantedParams(options.monitoredOnly);
+
+    if (options.strategy === 'random') {
+      const probe = await this.fetchWantedPage(endpoint, {
+        page: 1,
+        pageSize: 1,
+        extraParams,
+      });
+      if (probe.totalRecords <= 0) return [];
+      const totalPages = Math.max(1, Math.ceil(probe.totalRecords / pageSize));
+      const candidatePages = shuffleInPlace(
+        Array.from({ length: totalPages }, (_, idx) => idx + 1),
+      );
+      const collected: Record<string, unknown>[] = [];
+      for (const page of candidatePages.slice(0, maxPages)) {
+        const res = await this.fetchWantedPage(endpoint, {
+          page,
+          pageSize,
+          extraParams,
+        });
+        collected.push(...shuffleInPlace([...res.records]));
+        if (collected.length >= desiredRecords) break;
+      }
+      return collected;
+    }
+
+    const sortDirection =
+      options.strategy === 'newest_first' ? 'descending' : 'ascending';
+    let usedServerSort = true;
+    const collected: Record<string, unknown>[] = [];
+
+    for (let page = 1; page <= maxPages; page += 1) {
+      const res = await this.fetchWantedPage(endpoint, {
+        page,
+        pageSize,
+        sortKey: usedServerSort ? this.defaultSortKey : null,
+        sortDirection: usedServerSort ? sortDirection : null,
+        extraParams,
+      });
+      if (!res.usedSort) {
+        usedServerSort = false;
+      }
+      if (res.records.length === 0) break;
+      collected.push(...res.records);
+      if (usedServerSort && collected.length >= desiredRecords) break;
+      if (page * pageSize >= res.totalRecords) break;
+    }
+
+    if (!usedServerSort) {
+      collected.sort((a, b) => {
+        const aMs = parseIsoTimestamp(a.airDateUtc ?? a.airDate);
+        const bMs = parseIsoTimestamp(b.airDateUtc ?? b.airDate);
+        if (aMs === null && bMs === null) return 0;
+        if (aMs === null) return 1;
+        if (bMs === null) return -1;
+        return options.strategy === 'newest_first' ? bMs - aMs : aMs - bMs;
+      });
+    }
+
+    return collected;
+  }
+
+  private async resolveSmartCandidateForSeries(params: {
+    seriesId: number;
+    seriesTitle: string;
+    seedEp: Record<string, unknown>;
+    cutoffSeedIds: Set<number>;
+    passType: 'missing' | 'cutoff';
+    options: WantedQueryOptions;
+    pickedKeys: Set<string>;
+  }): Promise<MediaItem | null> {
+    const {
+      seriesId,
+      seriesTitle,
+      seedEp,
+      cutoffSeedIds,
+      passType,
+      options,
+      pickedKeys,
+    } = params;
+
+    let allEpisodes: Record<string, unknown>[];
+    try {
+      allEpisodes = await this.getSeriesEpisodes(seriesId);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      this.logger?.warning(
+        'hunter',
+        `Smart Backfill: failed to load episodes for "${seriesTitle}" (seriesId=${seriesId}): ${detail}; falling back to seed episode`,
+        this.instanceId,
+      );
+      const fallback = this.buildEpisodeItem(seedEp, seriesTitle);
+      if (
+        fallback &&
+        !options.excludeIds.has(fallback.externalId) &&
+        !pickedKeys.has(fallback.externalId)
+      ) {
+        pickedKeys.add(fallback.externalId);
+        return fallback;
+      }
+      return null;
+    }
+
+    const nowMs = Date.now();
+    const seasonsMap = new Map<
+      number,
+      { eligibleTotal: number; neededEps: Record<string, unknown>[] }
+    >();
+
+    for (const ep of allEpisodes) {
+      const seasonNum = ep.seasonNumber;
+      if (typeof seasonNum !== 'number' || seasonNum < 1) continue; // Skip Season 0 (Specials)
+      if (options.monitoredOnly && ep.monitored !== true) continue;
+
+      const hasFile = ep.hasFile === true;
+      if (passType === 'missing' && options.skipUnreleased && !hasFile) {
+        const airMs = parseIsoTimestamp(ep.airDateUtc ?? ep.airDate);
+        if (airMs === null || airMs > nowMs) continue;
+      }
+
+      let bucket = seasonsMap.get(seasonNum);
+      if (!bucket) {
+        bucket = { eligibleTotal: 0, neededEps: [] };
+        seasonsMap.set(seasonNum, bucket);
+      }
+      bucket.eligibleTotal += 1;
+
+      if (passType === 'missing') {
+        if (!hasFile) {
+          bucket.neededEps.push(ep);
+        }
+      } else {
+        const epFile =
+          ep.episodeFile && typeof ep.episodeFile === 'object'
+            ? (ep.episodeFile as Record<string, unknown>)
+            : null;
+        const epId = typeof ep.id === 'number' ? ep.id : -1;
+        const cutoffNotMet =
+          hasFile &&
+          (epFile?.qualityCutoffNotMet === true || cutoffSeedIds.has(epId));
+        if (cutoffNotMet) {
+          bucket.neededEps.push(ep);
+        }
+      }
+    }
+
+    const sortedSeasons = Array.from(seasonsMap.keys()).sort((a, b) => a - b);
+    const seedSeason =
+      typeof seedEp.seasonNumber === 'number' ? seedEp.seasonNumber : null;
+    const seedEpNum =
+      typeof seedEp.episodeNumber === 'number' ? seedEp.episodeNumber : null;
+    const seedCode =
+      seedSeason !== null && seedEpNum !== null
+        ? `S${String(seedSeason).padStart(2, '0')}E${String(seedEpNum).padStart(2, '0')}`
+        : null;
+    const passNoun = passType === 'missing' ? 'missing' : 'below cutoff';
+
+    for (const seasonNum of sortedSeasons) {
+      const bucket = seasonsMap.get(seasonNum);
+      if (!bucket || bucket.neededEps.length === 0) continue;
+
+      const seasonKey = `series:${seriesId}:season:${seasonNum}`;
+      if (options.excludeIds.has(seasonKey) || pickedKeys.has(seasonKey)) {
+        continue;
+      }
+
+      const neededCount = bucket.neededEps.length;
+      const eligibleTotal = Math.max(1, bucket.eligibleTotal);
+      const neededPct = Math.round((neededCount / eligibleTotal) * 100);
+      const meetsCount =
+        this.smartSeasonMinEpisodes > 0 && neededCount >= this.smartSeasonMinEpisodes;
+      const meetsPct =
+        this.smartSeasonMinPercent > 0 && neededPct >= this.smartSeasonMinPercent;
+
+      const seasonLabel = `S${String(seasonNum).padStart(2, '0')}`;
+      const pivotNote =
+        seedSeason !== null && seedSeason !== seasonNum && seedCode
+          ? `pivoted from ${seedCode} -> earliest incomplete ${seasonLabel}`
+          : `checked ${seasonLabel}`;
+
+      if (meetsCount || meetsPct) {
+        let sortDate: number | null = null;
+        for (const ep of bucket.neededEps) {
+          const airMs = parseIsoTimestamp(ep.airDateUtc ?? ep.airDate);
+          if (airMs !== null && (sortDate === null || airMs < sortDate)) {
+            sortDate = airMs;
+          }
+        }
+        const item: MediaItem = {
+          externalId: seasonKey,
+          mediaType: 'season',
+          title: `${seriesTitle} - Season ${String(seasonNum).padStart(2, '0')}`,
+          sortDate,
+          rawId: null,
+          parentId: String(seriesId),
+          seasonNumber: seasonNum,
+        };
+        pickedKeys.add(seasonKey);
+        this.logger?.info(
+          'hunter',
+          `Smart Backfill (${passType}): "${seriesTitle}" ${pivotNote} (${neededCount}/${eligibleTotal} eps, ${neededPct}% ${passNoun}) -> escalated to SeasonSearch`,
+          this.instanceId,
+        );
+        return item;
+      }
+
+      // Below SeasonSearch threshold: pick the earliest non-cooldown episode in this season
+      const orderedEps = [...bucket.neededEps].sort((a, b) => {
+        const aNum = typeof a.episodeNumber === 'number' ? a.episodeNumber : 0;
+        const bNum = typeof b.episodeNumber === 'number' ? b.episodeNumber : 0;
+        return aNum - bNum;
+      });
+
+      for (const ep of orderedEps) {
+        const item = this.buildEpisodeItem(ep, seriesTitle);
+        if (!item) continue;
+        if (options.excludeIds.has(item.externalId) || pickedKeys.has(item.externalId)) {
+          continue;
+        }
+        pickedKeys.add(item.externalId);
+        const epNum = typeof ep.episodeNumber === 'number' ? ep.episodeNumber : 0;
+        const targetCode = `${seasonLabel}E${String(epNum).padStart(2, '0')}`;
+        const epPivotNote =
+          seedCode && seedCode !== targetCode
+            ? `pivoted from ${seedCode} -> ${targetCode}`
+            : `selected ${targetCode}`;
+        this.logger?.info(
+          'hunter',
+          `Smart Backfill (${passType}): "${seriesTitle}" ${epPivotNote} (${neededCount}/${eligibleTotal} eps, ${neededPct}% ${passNoun}) -> EpisodeSearch`,
+          this.instanceId,
+        );
+        return item;
+      }
+    }
+
+    // Fallback: if all regular seasons are complete/cooled down and seed is a Special (S00), allow it
+    if (seedSeason === 0) {
+      const fallback = this.buildEpisodeItem(seedEp, seriesTitle);
+      if (
+        fallback &&
+        !options.excludeIds.has(fallback.externalId) &&
+        !pickedKeys.has(fallback.externalId)
+      ) {
+        pickedKeys.add(fallback.externalId);
+        return fallback;
+      }
+    }
+
+    return null;
+  }
+
+  private async collectSmartBackfill(
+    endpoint: string,
+    passType: 'missing' | 'cutoff',
+    options: WantedQueryOptions,
+  ): Promise<MediaItem[]> {
+    if (options.limit <= 0) return [];
+
+    const desiredSeeds = Math.max(options.limit * 10, 50);
+    const seedRecords = await this.collectRawWantedSeedRecords(
+      endpoint,
+      options,
+      desiredSeeds,
+    );
+    if (seedRecords.length === 0) return [];
+
+    // Group seed records by seriesId in strategy order, while tracking cutoff seed episode IDs
+    const seriesOrder: {
+      seriesId: number;
+      seriesTitle: string;
+      seedEp: Record<string, unknown>;
+    }[] = [];
+    const seenSeries = new Set<number>();
+    const cutoffSeedIdsBySeries = new Map<number, Set<number>>();
+
+    for (const ep of seedRecords) {
+      const seriesId = ep.seriesId;
+      if (typeof seriesId !== 'number') continue;
+      if (typeof ep.id === 'number') {
+        let idSet = cutoffSeedIdsBySeries.get(seriesId);
+        if (!idSet) {
+          idSet = new Set<number>();
+          cutoffSeedIdsBySeries.set(seriesId, idSet);
+        }
+        idSet.add(ep.id);
+      }
+      if (!seenSeries.has(seriesId)) {
+        seenSeries.add(seriesId);
+        const series =
+          ep.series && typeof ep.series === 'object'
+            ? (ep.series as Record<string, unknown>)
+            : {};
+        const seriesTitle =
+          typeof series.title === 'string' && series.title.trim()
+            ? series.title.trim()
+            : `Series #${seriesId}`;
+        seriesOrder.push({ seriesId, seriesTitle, seedEp: ep });
+      }
+    }
+
+    const picked: MediaItem[] = [];
+    const pickedKeys = new Set<string>();
+    const exhaustedSeries = new Set<number>();
+
+    // Round-robin over candidate series so batches spread across shows first,
+    // while still filling remaining batch slots if a single show has multiple incomplete seasons.
+    while (picked.length < options.limit && exhaustedSeries.size < seriesOrder.length) {
+      let progress = false;
+      for (const entry of seriesOrder) {
+        if (picked.length >= options.limit) break;
+        if (exhaustedSeries.has(entry.seriesId)) continue;
+
+        const candidate = await this.resolveSmartCandidateForSeries({
+          seriesId: entry.seriesId,
+          seriesTitle: entry.seriesTitle,
+          seedEp: entry.seedEp,
+          cutoffSeedIds: cutoffSeedIdsBySeries.get(entry.seriesId) ?? new Set<number>(),
+          passType,
+          options,
+          pickedKeys,
+        });
+
+        if (candidate) {
+          picked.push(candidate);
+          progress = true;
+        } else {
+          exhaustedSeries.add(entry.seriesId);
+        }
+      }
+      if (!progress) break;
+    }
+
+    return picked;
+  }
+
   async getMissing(options: WantedQueryOptions): Promise<MediaItem[]> {
+    if (this.searchTarget === 'smart_backfill') {
+      return this.collectSmartBackfill('/wanted/missing', 'missing', options);
+    }
     return this.collectPaginatedWanted(
       '/wanted/missing',
       options,
@@ -1008,6 +1399,9 @@ export class SonarrClient extends BaseArrClient {
   }
 
   async getCutoffUnmet(options: WantedQueryOptions): Promise<MediaItem[]> {
+    if (this.searchTarget === 'smart_backfill') {
+      return this.collectSmartBackfill('/wanted/cutoff', 'cutoff', options);
+    }
     return this.collectPaginatedWanted(
       '/wanted/cutoff',
       options,
@@ -1667,7 +2061,10 @@ export function createArrClient(
     | 'sonarr_search_mode'
     | 'whisparr_mode'
     | 'search_target'
-  >,
+  > & {
+    smart_season_min_episodes?: number;
+    smart_season_min_percent?: number;
+  },
   timeoutSeconds: number,
   logger?: AppLogger,
 ): BaseArrClient {
@@ -1688,6 +2085,8 @@ export function createArrClient(
         ...common,
         searchMode: instance.sonarr_search_mode,
         searchTarget: instance.search_target,
+        smartSeasonMinEpisodes: instance.smart_season_min_episodes,
+        smartSeasonMinPercent: instance.smart_season_min_percent,
       });
     case 'lidarr':
       return new LidarrClient({

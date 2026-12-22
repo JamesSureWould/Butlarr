@@ -17,6 +17,10 @@ import {
   type LogLevel,
   type MediaType,
   type PassType,
+  type ScheduleAction,
+  type ScheduleRule,
+  type ScheduleRuleCreateInput,
+  type ScheduleRuleUpdateInput,
   type SearchHistoryCreateInput,
   type SearchHistoryEntry,
   type SearchTarget,
@@ -60,6 +64,8 @@ interface RawInstanceRow {
   hourly_search_cap: number;
   monitored_only: number;
   skip_unreleased: number;
+  smart_season_min_episodes?: number | null;
+  smart_season_min_percent?: number | null;
   detected_version: string | null;
   last_queue_count: number | null;
   last_run_at: string | null;
@@ -96,6 +102,28 @@ interface RawLogRow {
   created_at: string;
 }
 
+interface RawScheduleRow {
+  id: number;
+  name: string;
+  instance_id: number | null;
+  instance_name: string | null;
+  enabled: number;
+  days_of_week: string;
+  start_time: string;
+  end_time: string;
+  action: ScheduleAction;
+  interval_minutes: number | null;
+  selection_strategy: SelectionStrategy | null;
+  search_target?: SearchTarget | null;
+  missing_batch_size: number | null;
+  cutoff_batch_size: number | null;
+  max_queue_size: number | null;
+  hourly_search_cap: number | null;
+  dry_run: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS app_settings (
   id                      INTEGER PRIMARY KEY CHECK (id = 1),
@@ -130,6 +158,8 @@ CREATE TABLE IF NOT EXISTS instances (
   hourly_search_cap   INTEGER NOT NULL DEFAULT 20 CHECK (hourly_search_cap >= 0),
   monitored_only      INTEGER NOT NULL DEFAULT 1,
   skip_unreleased     INTEGER NOT NULL DEFAULT 1,
+  smart_season_min_episodes INTEGER NOT NULL DEFAULT 3 CHECK (smart_season_min_episodes >= 0),
+  smart_season_min_percent  INTEGER NOT NULL DEFAULT 50 CHECK (smart_season_min_percent >= 0 AND smart_season_min_percent <= 100),
   detected_version    TEXT,
   last_queue_count    INTEGER,
   last_run_at         TEXT,
@@ -181,6 +211,30 @@ CREATE INDEX IF NOT EXISTS idx_logs_level_time
 
 CREATE INDEX IF NOT EXISTS idx_logs_time
   ON app_logs (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS schedule_rules (
+  id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+  name                TEXT NOT NULL,
+  instance_id         INTEGER REFERENCES instances(id) ON DELETE CASCADE,
+  enabled             INTEGER NOT NULL DEFAULT 1,
+  days_of_week        TEXT NOT NULL,
+  start_time          TEXT NOT NULL,
+  end_time            TEXT NOT NULL,
+  action              TEXT NOT NULL CHECK (action IN ('pause', 'override')),
+  interval_minutes    INTEGER,
+  selection_strategy  TEXT CHECK (selection_strategy IS NULL OR selection_strategy IN ('random', 'newest_first', 'oldest_first')),
+  search_target       TEXT,
+  missing_batch_size  INTEGER,
+  cutoff_batch_size   INTEGER,
+  max_queue_size      INTEGER,
+  hourly_search_cap   INTEGER,
+  dry_run             INTEGER,
+  created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+  updated_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_schedule_rules_instance
+  ON schedule_rules (instance_id, enabled);
 `;
 
 function resolveApiVersion(appType: AppType, requested?: ApiVersion): ApiVersion {
@@ -234,6 +288,10 @@ function mapInstanceRow(row: RawInstanceRow): InstanceRecord {
     hourly_search_cap: row.hourly_search_cap,
     monitored_only: Boolean(row.monitored_only),
     skip_unreleased: Boolean(row.skip_unreleased),
+    smart_season_min_episodes:
+      typeof row.smart_season_min_episodes === 'number' ? row.smart_season_min_episodes : 3,
+    smart_season_min_percent:
+      typeof row.smart_season_min_percent === 'number' ? row.smart_season_min_percent : 50,
     detected_version: row.detected_version,
     last_queue_count: row.last_queue_count,
     last_run_at: row.last_run_at,
@@ -260,6 +318,76 @@ function mapHistoryRow(row: RawHistoryRow): SearchHistoryEntry {
     error_message: row.error_message,
     cooldown_active: Boolean(row.cooldown_active),
     searched_at: row.searched_at,
+  };
+}
+
+const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+function normalizeDaysOfWeek(days: number[]): number[] {
+  const unique = new Set<number>();
+  for (const d of days) {
+    if (Number.isInteger(d) && d >= 0 && d <= 6) {
+      unique.add(d);
+    }
+  }
+  const sorted = Array.from(unique).sort((a, b) => a - b);
+  if (sorted.length === 0) {
+    throw new Error('Select at least one day of the week.');
+  }
+  return sorted;
+}
+
+function normalizeTimeString(value: string, label: string): string {
+  const trimmed = value.trim();
+  if (!HHMM_RE.test(trimmed)) {
+    throw new Error(`${label} must be in HH:MM (24-hour) format.`);
+  }
+  return trimmed;
+}
+
+function clampNullableInt(
+  val: number | null | undefined,
+  min: number,
+  max: number,
+): number | null {
+  if (val === undefined || val === null) return null;
+  if (!Number.isFinite(val)) return null;
+  return Math.max(min, Math.min(max, Math.floor(val)));
+}
+
+function mapScheduleRow(row: RawScheduleRow): ScheduleRule {
+  let parsedDays: number[] = [];
+  try {
+    const raw = JSON.parse(row.days_of_week);
+    if (Array.isArray(raw)) {
+      parsedDays = raw
+        .filter((n): n is number => Number.isInteger(n) && n >= 0 && n <= 6)
+        .sort((a, b) => a - b);
+    }
+  } catch {
+    parsedDays = [];
+  }
+
+  return {
+    id: row.id,
+    name: row.name,
+    instance_id: row.instance_id,
+    instance_name: row.instance_name,
+    enabled: Boolean(row.enabled),
+    days_of_week: parsedDays,
+    start_time: row.start_time,
+    end_time: row.end_time,
+    action: row.action,
+    interval_minutes: row.interval_minutes,
+    selection_strategy: row.selection_strategy,
+    search_target: row.search_target ?? null,
+    missing_batch_size: row.missing_batch_size,
+    cutoff_batch_size: row.cutoff_batch_size,
+    max_queue_size: row.max_queue_size,
+    hourly_search_cap: row.hourly_search_cap,
+    dry_run: row.dry_run === null ? null : Boolean(row.dry_run),
+    created_at: row.created_at,
+    updated_at: row.updated_at,
   };
 }
 
@@ -408,6 +536,27 @@ export class DatabaseStore {
       } finally {
         this.db.pragma('foreign_keys = ON');
       }
+    }
+
+    const latestInstanceCols = this.db
+      .prepare('PRAGMA table_info(instances)')
+      .all() as { name: string }[];
+    if (!latestInstanceCols.some((c) => c.name === 'smart_season_min_episodes')) {
+      this.db.exec(
+        'ALTER TABLE instances ADD COLUMN smart_season_min_episodes INTEGER NOT NULL DEFAULT 3',
+      );
+    }
+    if (!latestInstanceCols.some((c) => c.name === 'smart_season_min_percent')) {
+      this.db.exec(
+        'ALTER TABLE instances ADD COLUMN smart_season_min_percent INTEGER NOT NULL DEFAULT 50',
+      );
+    }
+
+    const scheduleCols = this.db
+      .prepare('PRAGMA table_info(schedule_rules)')
+      .all() as { name: string }[];
+    if (!scheduleCols.some((c) => c.name === 'search_target')) {
+      this.db.exec('ALTER TABLE schedule_rules ADD COLUMN search_target TEXT');
     }
 
     const histTable = this.db
@@ -604,8 +753,9 @@ export class DatabaseStore {
           selection_strategy, interval_minutes, missing_batch_size,
           cutoff_batch_size, cooldown_days, max_queue_size,
           hourly_search_cap, monitored_only, skip_unreleased,
+          smart_season_min_episodes, smart_season_min_percent,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         cleanName,
@@ -627,6 +777,8 @@ export class DatabaseStore {
         Math.max(0, Math.min(1000, Math.floor(input.hourly_search_cap ?? 20))),
         input.monitored_only === false ? 0 : 1,
         input.skip_unreleased === false ? 0 : 1,
+        Math.max(0, Math.min(50, Math.floor(input.smart_season_min_episodes ?? 3))),
+        Math.max(0, Math.min(100, Math.floor(input.smart_season_min_percent ?? 50))),
         now,
         now,
       );
@@ -699,9 +851,11 @@ export class DatabaseStore {
              cooldown_days = ?,
              max_queue_size = ?,
              hourly_search_cap = ?,
-             monitored_only = ?,
-             skip_unreleased = ?,
-             updated_at = ?
+              monitored_only = ?,
+              skip_unreleased = ?,
+              smart_season_min_episodes = ?,
+              smart_season_min_percent = ?,
+              updated_at = ?
          WHERE id = ?`,
       )
       .run(
@@ -742,6 +896,24 @@ export class DatabaseStore {
         ),
         (patch.monitored_only ?? existing.monitored_only) ? 1 : 0,
         (patch.skip_unreleased ?? existing.skip_unreleased) ? 1 : 0,
+        Math.max(
+          0,
+          Math.min(
+            50,
+            Math.floor(
+              patch.smart_season_min_episodes ?? existing.smart_season_min_episodes,
+            ),
+          ),
+        ),
+        Math.max(
+          0,
+          Math.min(
+            100,
+            Math.floor(
+              patch.smart_season_min_percent ?? existing.smart_season_min_percent,
+            ),
+          ),
+        ),
         now,
         id,
       );
@@ -1098,5 +1270,328 @@ export class DatabaseStore {
       message: row.message,
       created_at: row.created_at,
     }));
+  }
+
+  listScheduleRules(options?: { enabledOnly?: boolean; instanceId?: number | null }): ScheduleRule[] {
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+
+    if (options?.enabledOnly) {
+      conditions.push('s.enabled = 1');
+    }
+    if (options?.instanceId !== undefined && options?.instanceId !== null) {
+      conditions.push('(s.instance_id IS NULL OR s.instance_id = ?)');
+      params.push(options.instanceId);
+    }
+
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(
+        `SELECT s.*, i.name AS instance_name
+         FROM schedule_rules s
+         LEFT JOIN instances i ON i.id = s.instance_id
+         ${where}
+         ORDER BY s.instance_id IS NOT NULL DESC, s.start_time ASC, s.id ASC`,
+      )
+      .all(...params) as RawScheduleRow[];
+
+    return rows.map(mapScheduleRow);
+  }
+
+  getScheduleRule(id: number): ScheduleRule | null {
+    const row = this.db
+      .prepare(
+        `SELECT s.*, i.name AS instance_name
+         FROM schedule_rules s
+         LEFT JOIN instances i ON i.id = s.instance_id
+         WHERE s.id = ?`,
+      )
+      .get(id) as RawScheduleRow | undefined;
+    return row ? mapScheduleRow(row) : null;
+  }
+
+  createScheduleRule(input: ScheduleRuleCreateInput): ScheduleRule {
+    const cleanName = input.name.trim();
+    if (!cleanName) {
+      throw new Error('Schedule rule name is required.');
+    }
+
+    let instanceId: number | null = null;
+    let targetInstanceAppType: AppType | null = null;
+    if (input.instance_id !== undefined && input.instance_id !== null) {
+      const existingInst = this.getInstance(input.instance_id);
+      if (!existingInst) {
+        throw new Error('Selected instance does not exist.');
+      }
+      instanceId = existingInst.id;
+      targetInstanceAppType = existingInst.app_type;
+    }
+
+    const days = normalizeDaysOfWeek(input.days_of_week);
+    const startTime = normalizeTimeString(input.start_time, 'Start time');
+    const endTime = normalizeTimeString(input.end_time, 'End time');
+    const action: ScheduleAction = input.action === 'pause' ? 'pause' : 'override';
+
+    const intervalMinutes =
+      action === 'override' ? clampNullableInt(input.interval_minutes, 1, 10080) : null;
+    const selectionStrategy: SelectionStrategy | null =
+      action === 'override' &&
+      (input.selection_strategy === 'random' ||
+        input.selection_strategy === 'newest_first' ||
+        input.selection_strategy === 'oldest_first')
+        ? input.selection_strategy
+        : null;
+
+    let searchTarget: SearchTarget | null = null;
+    if (action === 'override' && input.search_target && targetInstanceAppType) {
+      const allowed = ALLOWED_SEARCH_TARGETS_BY_APP[targetInstanceAppType];
+      if ((allowed as readonly string[]).includes(input.search_target)) {
+        searchTarget = input.search_target;
+      } else {
+        throw new Error(
+          `Search target "${input.search_target}" is not valid for ${targetInstanceAppType}.`,
+        );
+      }
+    }
+
+    const missingBatch =
+      action === 'override' ? clampNullableInt(input.missing_batch_size, 0, 100) : null;
+    const cutoffBatch =
+      action === 'override' ? clampNullableInt(input.cutoff_batch_size, 0, 100) : null;
+    const maxQueue =
+      action === 'override' ? clampNullableInt(input.max_queue_size, 0, 1000) : null;
+    const hourlyCap =
+      action === 'override' ? clampNullableInt(input.hourly_search_cap, 0, 1000) : null;
+    const dryRunVal =
+      action === 'override' && typeof input.dry_run === 'boolean'
+        ? input.dry_run
+          ? 1
+          : 0
+        : null;
+
+    if (
+      action === 'override' &&
+      intervalMinutes === null &&
+      selectionStrategy === null &&
+      searchTarget === null &&
+      missingBatch === null &&
+      cutoffBatch === null &&
+      maxQueue === null &&
+      hourlyCap === null &&
+      dryRunVal === null
+    ) {
+      throw new Error('Override rules must specify at least one setting to override.');
+    }
+
+    const now = utcNowIso();
+    const res = this.db
+      .prepare(
+        `INSERT INTO schedule_rules (
+          name, instance_id, enabled, days_of_week, start_time, end_time, action,
+          interval_minutes, selection_strategy, search_target, missing_batch_size, cutoff_batch_size,
+          max_queue_size, hourly_search_cap, dry_run, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        cleanName,
+        instanceId,
+        input.enabled === false ? 0 : 1,
+        JSON.stringify(days),
+        startTime,
+        endTime,
+        action,
+        intervalMinutes,
+        selectionStrategy,
+        searchTarget,
+        missingBatch,
+        cutoffBatch,
+        maxQueue,
+        hourlyCap,
+        dryRunVal,
+        now,
+        now,
+      );
+
+    const created = this.getScheduleRule(Number(res.lastInsertRowid));
+    if (!created) {
+      throw new Error('Failed to load created schedule rule.');
+    }
+    return created;
+  }
+
+  updateScheduleRule(id: number, patch: ScheduleRuleUpdateInput): ScheduleRule | null {
+    const existing = this.getScheduleRule(id);
+    if (!existing) {
+      return null;
+    }
+
+    const nextName = patch.name !== undefined ? patch.name.trim() : existing.name;
+    if (!nextName) {
+      throw new Error('Schedule rule name cannot be blank.');
+    }
+
+    let nextInstanceId = existing.instance_id;
+    let targetInstanceAppType: AppType | null = null;
+    if (patch.instance_id !== undefined) {
+      if (patch.instance_id === null) {
+        nextInstanceId = null;
+      } else {
+        const inst = this.getInstance(patch.instance_id);
+        if (!inst) {
+          throw new Error('Selected instance does not exist.');
+        }
+        nextInstanceId = inst.id;
+        targetInstanceAppType = inst.app_type;
+      }
+    } else if (existing.instance_id !== null) {
+      targetInstanceAppType = this.getInstance(existing.instance_id)?.app_type ?? null;
+    }
+
+    const nextEnabled = patch.enabled !== undefined ? patch.enabled : existing.enabled;
+    const nextDays =
+      patch.days_of_week !== undefined
+        ? normalizeDaysOfWeek(patch.days_of_week)
+        : existing.days_of_week;
+    const nextStart =
+      patch.start_time !== undefined
+        ? normalizeTimeString(patch.start_time, 'Start time')
+        : existing.start_time;
+    const nextEnd =
+      patch.end_time !== undefined
+        ? normalizeTimeString(patch.end_time, 'End time')
+        : existing.end_time;
+    const nextAction: ScheduleAction = patch.action ?? existing.action;
+
+    const nextInterval =
+      nextAction === 'override'
+        ? patch.interval_minutes !== undefined
+          ? clampNullableInt(patch.interval_minutes, 1, 10080)
+          : existing.interval_minutes
+        : null;
+
+    const nextStrategy: SelectionStrategy | null =
+      nextAction === 'override'
+        ? patch.selection_strategy !== undefined
+          ? patch.selection_strategy === 'random' ||
+            patch.selection_strategy === 'newest_first' ||
+            patch.selection_strategy === 'oldest_first'
+            ? patch.selection_strategy
+            : null
+          : existing.selection_strategy
+        : null;
+
+    let nextSearchTarget: SearchTarget | null = null;
+    if (nextAction === 'override' && targetInstanceAppType) {
+      const candidateTarget =
+        patch.search_target !== undefined ? patch.search_target : existing.search_target;
+      if (candidateTarget) {
+        const allowed = ALLOWED_SEARCH_TARGETS_BY_APP[targetInstanceAppType];
+        if ((allowed as readonly string[]).includes(candidateTarget)) {
+          nextSearchTarget = candidateTarget;
+        } else if (patch.search_target !== undefined) {
+          throw new Error(
+            `Search target "${candidateTarget}" is not valid for ${targetInstanceAppType}.`,
+          );
+        }
+      }
+    }
+
+    const nextMissing =
+      nextAction === 'override'
+        ? patch.missing_batch_size !== undefined
+          ? clampNullableInt(patch.missing_batch_size, 0, 100)
+          : existing.missing_batch_size
+        : null;
+
+    const nextCutoff =
+      nextAction === 'override'
+        ? patch.cutoff_batch_size !== undefined
+          ? clampNullableInt(patch.cutoff_batch_size, 0, 100)
+          : existing.cutoff_batch_size
+        : null;
+
+    const nextMaxQueue =
+      nextAction === 'override'
+        ? patch.max_queue_size !== undefined
+          ? clampNullableInt(patch.max_queue_size, 0, 1000)
+          : existing.max_queue_size
+        : null;
+
+    const nextHourlyCap =
+      nextAction === 'override'
+        ? patch.hourly_search_cap !== undefined
+          ? clampNullableInt(patch.hourly_search_cap, 0, 1000)
+          : existing.hourly_search_cap
+        : null;
+
+    const nextDryRun =
+      nextAction === 'override'
+        ? patch.dry_run !== undefined
+          ? patch.dry_run
+          : existing.dry_run
+        : null;
+
+    if (
+      nextAction === 'override' &&
+      nextInterval === null &&
+      nextStrategy === null &&
+      nextSearchTarget === null &&
+      nextMissing === null &&
+      nextCutoff === null &&
+      nextMaxQueue === null &&
+      nextHourlyCap === null &&
+      nextDryRun === null
+    ) {
+      throw new Error('Override rules must specify at least one setting to override.');
+    }
+
+    const now = utcNowIso();
+    this.db
+      .prepare(
+        `UPDATE schedule_rules
+         SET name = ?,
+             instance_id = ?,
+             enabled = ?,
+             days_of_week = ?,
+             start_time = ?,
+             end_time = ?,
+             action = ?,
+             interval_minutes = ?,
+             selection_strategy = ?,
+             search_target = ?,
+             missing_batch_size = ?,
+             cutoff_batch_size = ?,
+             max_queue_size = ?,
+             hourly_search_cap = ?,
+             dry_run = ?,
+             updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(
+        nextName,
+        nextInstanceId,
+        nextEnabled ? 1 : 0,
+        JSON.stringify(nextDays),
+        nextStart,
+        nextEnd,
+        nextAction,
+        nextInterval,
+        nextStrategy,
+        nextSearchTarget,
+        nextMissing,
+        nextCutoff,
+        nextMaxQueue,
+        nextHourlyCap,
+        nextDryRun === null ? null : nextDryRun ? 1 : 0,
+        now,
+        id,
+      );
+
+    return this.getScheduleRule(id);
+  }
+
+  deleteScheduleRule(id: number): boolean {
+    const res = this.db.prepare('DELETE FROM schedule_rules WHERE id = ?').run(id);
+    return res.changes > 0;
   }
 }

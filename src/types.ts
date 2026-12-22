@@ -4,6 +4,7 @@ export type SonarrSearchMode = 'episode' | 'season';
 export type WhisparrMode = 'v2' | 'v3';
 export type SearchTarget =
   | 'movie'
+  | 'smart_backfill'
   | 'episode'
   | 'season'
   | 'series'
@@ -100,6 +101,12 @@ export const SEARCH_TARGET_OPTIONS_BY_APP: Record<AppType, SearchTargetOption[]>
       label: 'Episodes (EpisodeSearch)',
       shortLabel: 'Episodes',
       hint: 'Triggers a targeted search for each individual missing or upgrade-eligible episode.',
+    },
+    {
+      value: 'smart_backfill',
+      label: 'Smart Backfill (Auto Episode / Season)',
+      shortLabel: 'Smart Backfill',
+      hint: 'Checks the full series, pivots to the earliest incomplete season (S01, S02…), and escalates to SeasonSearch when missing or upgrade-eligible episodes meet your threshold.',
     },
     {
       value: 'season',
@@ -217,6 +224,72 @@ export interface AppSettings {
   updated_at: string;
 }
 
+export type ScheduleAction = 'pause' | 'override';
+
+export interface ActiveScheduleSummary {
+  rule_id: number;
+  rule_name: string;
+  action: ScheduleAction;
+  ends_at: string | null;
+  summary: string;
+  effective_interval_minutes: number;
+  effective_selection_strategy: SelectionStrategy;
+  effective_search_target: SearchTarget;
+  effective_missing_batch_size: number;
+  effective_cutoff_batch_size: number;
+  effective_max_queue_size: number;
+  effective_hourly_search_cap: number;
+  effective_dry_run: boolean;
+}
+
+export interface ScheduleRule {
+  id: number;
+  name: string;
+  instance_id: number | null;
+  instance_name: string | null;
+  enabled: boolean;
+  days_of_week: number[];
+  start_time: string;
+  end_time: string;
+  action: ScheduleAction;
+  interval_minutes: number | null;
+  selection_strategy: SelectionStrategy | null;
+  search_target: SearchTarget | null;
+  missing_batch_size: number | null;
+  cutoff_batch_size: number | null;
+  max_queue_size: number | null;
+  hourly_search_cap: number | null;
+  dry_run: boolean | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ScheduleRulePayload {
+  name: string;
+  instance_id: number | null;
+  enabled: boolean;
+  days_of_week: number[];
+  start_time: string;
+  end_time: string;
+  action: ScheduleAction;
+  interval_minutes: number | null;
+  selection_strategy: SelectionStrategy | null;
+  search_target: SearchTarget | null;
+  missing_batch_size: number | null;
+  cutoff_batch_size: number | null;
+  max_queue_size: number | null;
+  hourly_search_cap: number | null;
+  dry_run: boolean | null;
+}
+
+export interface SchedulesResponse {
+  rules: ScheduleRule[];
+  server_time_iso: string;
+  server_timezone: string;
+  server_day_of_week: number;
+  server_time_hhmm: string;
+}
+
 export interface Instance {
   id: number;
   name: string;
@@ -238,6 +311,8 @@ export interface Instance {
   hourly_search_cap: number;
   monitored_only: boolean;
   skip_unreleased: boolean;
+  smart_season_min_episodes: number;
+  smart_season_min_percent: number;
   detected_version: string | null;
   last_queue_count: number | null;
   last_run_at: string | null;
@@ -248,6 +323,7 @@ export interface Instance {
   searches_last_hour: number;
   next_run_at: string | null;
   is_running: boolean;
+  active_schedule: ActiveScheduleSummary | null;
 }
 
 export interface InstanceFormPayload {
@@ -269,6 +345,8 @@ export interface InstanceFormPayload {
   hourly_search_cap: number;
   monitored_only: boolean;
   skip_unreleased: boolean;
+  smart_season_min_episodes: number;
+  smart_season_min_percent: number;
 }
 
 export interface DashboardData {

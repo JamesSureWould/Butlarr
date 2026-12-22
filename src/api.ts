@@ -8,6 +8,9 @@ import type {
   LogLevel,
   PassType,
   RunInstanceResponse,
+  ScheduleRule,
+  ScheduleRulePayload,
+  SchedulesResponse,
   SearchHistoryEntry,
   TestConnectionResponse,
 } from './types';
@@ -156,6 +159,30 @@ export const api = {
 
   clearLogs: () =>
     apiRequest<{ deleted: number }>('/api/logs', {
+      method: 'DELETE',
+    }),
+
+  getSchedules: () => apiRequest<SchedulesResponse>('/api/schedules'),
+
+  createSchedule: (payload: ScheduleRulePayload) =>
+    apiRequest<{ rule: ScheduleRule }>('/api/schedules', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateSchedule: (id: number, payload: Partial<ScheduleRulePayload>) =>
+    apiRequest<{ rule: ScheduleRule }>(`/api/schedules/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  toggleSchedule: (id: number) =>
+    apiRequest<{ rule: ScheduleRule }>(`/api/schedules/${id}/toggle`, {
+      method: 'POST',
+    }),
+
+  deleteSchedule: (id: number) =>
+    apiRequest<{ deleted: boolean; id: number }>(`/api/schedules/${id}`, {
       method: 'DELETE',
     }),
 };
