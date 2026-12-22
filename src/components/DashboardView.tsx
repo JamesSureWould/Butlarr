@@ -8,6 +8,7 @@ import {
   Pencil,
   Activity,
   ChevronDown,
+  Clock,
 } from 'lucide-react';
 import { api } from '../api';
 import { InfoTip } from './InfoTip';
@@ -16,6 +17,7 @@ import {
   defaultSearchTargetForApp,
   formatSearchTargetLabel,
   type ActivityQueueItem,
+  type AppSettings,
   type AppTheme,
   type DashboardData,
   type Instance,
@@ -146,6 +148,7 @@ function formatBytes(bytes: number | null): string | null {
 interface CountdownClockProps {
   enabled: boolean;
   isBusy: boolean;
+  isBlocked: boolean;
   nextRunAt: string | null;
   intervalMinutes: number;
   nowMs: number;
@@ -155,6 +158,7 @@ interface CountdownClockProps {
 function CountdownClock({
   enabled,
   isBusy,
+  isBlocked,
   nextRunAt,
   intervalMinutes,
   nowMs,
@@ -183,7 +187,7 @@ function CountdownClock({
       primaryText = '...';
       subText = 'sched';
       progress = 0.25;
-      strokeColor = theme.clockStroke;
+      strokeColor = isBlocked ? '#f59e0b' : theme.clockStroke;
       primaryClass = 'text-slate-300 text-xs';
       tooltip = 'Scheduling next run';
     } else {
@@ -191,19 +195,21 @@ function CountdownClock({
       const diffSec = Math.ceil(remainingMs / 1000);
       const totalMs = Math.max(60_000, intervalMinutes * 60 * 1000);
       const shortAt = formatShortClock(nextRunAt);
-      tooltip = `Next scheduled run at ${formatTimestamp(nextRunAt)}`;
+      tooltip = isBlocked
+        ? `Held — next check at ${formatTimestamp(nextRunAt)}`
+        : `Next scheduled run at ${formatTimestamp(nextRunAt)}`;
 
       if (diffSec <= 0) {
         primaryText = 'DUE';
-        subText = 'soon';
+        subText = isBlocked ? 'held' : 'soon';
         progress = 0.04;
         strokeColor = '#fbbf24';
         primaryClass = 'text-amber-300 text-xs';
       } else {
         progress = Math.max(0.03, Math.min(1, remainingMs / totalMs));
-        strokeColor = theme.clockStroke;
-        primaryClass = 'text-slate-100 text-[13px]';
-        subText = shortAt || 'next';
+        strokeColor = isBlocked ? '#f59e0b' : theme.clockStroke;
+        primaryClass = isBlocked ? 'text-amber-300 text-[13px]' : 'text-slate-100 text-[13px]';
+        subText = isBlocked ? 'held' : shortAt || 'next';
 
         const days = Math.floor(diffSec / 86400);
         const hours = Math.floor((diffSec % 86400) / 3600);
@@ -213,13 +219,13 @@ function CountdownClock({
 
         if (days > 0) {
           primaryText = `${days}d ${pad2(hours)}h`;
-          primaryClass = 'text-slate-100 text-xs';
+          primaryClass = isBlocked ? 'text-amber-300 text-xs' : 'text-slate-100 text-xs';
         } else if (hours > 0) {
           primaryText = `${hours}h ${pad2(minutes)}m`;
-          primaryClass = 'text-slate-100 text-xs';
+          primaryClass = isBlocked ? 'text-amber-300 text-xs' : 'text-slate-100 text-xs';
         } else {
           primaryText = `${pad2(minutes)}:${pad2(seconds)}`;
-          primaryClass = 'text-slate-100 text-sm';
+          primaryClass = isBlocked ? 'text-amber-300 text-sm' : 'text-slate-100 text-sm';
         }
       }
     }
@@ -268,12 +274,131 @@ function CountdownClock({
         <span className={`font-mono tabular-nums font-semibold tracking-tight ${primaryClass}`}>
           {primaryText}
         </span>
-        <span className="mt-0.5 text-[10px] font-mono tabular-nums text-slate-400 truncate max-w-[60px]">
+        <span
+          className={`mt-0.5 text-[10px] font-mono tabular-nums truncate max-w-[60px] ${
+            isBlocked && enabled && !isBusy ? 'text-amber-400/90' : 'text-slate-400'
+          }`}
+        >
           {subText}
         </span>
       </div>
     </div>
   );
+}
+
+function CompactNextRun({
+  enabled,
+  isBusy,
+  isBlocked,
+  nextRunAt,
+  theme,
+}: {
+  enabled: boolean;
+  isBusy: boolean;
+  isBlocked: boolean;
+  nextRunAt: string | null;
+  theme: AppTheme;
+}) {
+  const fullTip = enabled && nextRunAt ? `Next run: ${formatTimestamp(nextRunAt)}` : undefined;
+  const clockLabel = enabled ? formatShortClock(nextRunAt) : '';
+
+  return (
+    <div title={fullTip} className="text-right shrink-0 space-y-0.5">
+      <div className="inline-flex items-center justify-end gap-1 text-[11px] text-slate-500">
+        <Clock className="w-3 h-3" aria-hidden="true" />
+        <span>{isBlocked && enabled ? 'Next check' : 'Next run'}</span>
+      </div>
+      <div
+        className={`text-sm font-mono tabular-nums font-semibold ${
+          isBusy
+            ? 'text-amber-300'
+            : !enabled
+              ? 'text-slate-400'
+              : isBlocked
+                ? 'text-amber-400'
+                : theme.accentText
+        }`}
+      >
+        {isBusy ? 'Running...' : !enabled ? 'Paused' : clockLabel || 'Scheduling...'}
+      </div>
+      {isBlocked && enabled && !isBusy && (
+        <div className="text-[11px] font-medium text-amber-400">Held</div>
+      )}
+    </div>
+  );
+}
+
+interface InstanceBlockState {
+  queueFull: boolean;
+  instanceCapHit: boolean;
+  globalCapHit: boolean;
+  zeroBatch: boolean;
+  lastError: boolean;
+  reasons: string[];
+  hasHold: boolean;
+}
+
+function getInstanceBlockState(
+  inst: Instance,
+  settings: AppSettings | undefined,
+  globalSearchesLastHour: number,
+  effectiveDryRun: boolean,
+): InstanceBlockState {
+  const queueFull =
+    (inst.max_queue_size > 0 &&
+      inst.last_queue_count !== null &&
+      inst.last_queue_count >= inst.max_queue_size) ||
+    inst.last_run_status === 'skipped_queue';
+
+  const instanceCapHit =
+    !effectiveDryRun &&
+    ((inst.hourly_search_cap > 0 && inst.searches_last_hour >= inst.hourly_search_cap) ||
+      (inst.last_run_status === 'skipped_cap' &&
+        inst.hourly_search_cap > 0 &&
+        inst.searches_last_hour >= inst.hourly_search_cap));
+
+  const globalCapHit =
+    !effectiveDryRun &&
+    Boolean(
+      settings &&
+        settings.global_hourly_cap > 0 &&
+        globalSearchesLastHour >= settings.global_hourly_cap,
+    );
+
+  const zeroBatch = inst.missing_batch_size === 0 && inst.cutoff_batch_size === 0;
+  const lastError = inst.last_run_status === 'error';
+
+  const reasons: string[] = [];
+  if (queueFull) {
+    reasons.push(
+      inst.last_queue_count !== null
+        ? `Queue is full (${inst.last_queue_count}/${inst.max_queue_size})`
+        : `Queue gate reached (max ${inst.max_queue_size})`,
+    );
+  }
+  if (instanceCapHit) {
+    reasons.push(
+      `Hourly search limit reached (${inst.searches_last_hour}/${inst.hourly_search_cap})`,
+    );
+  }
+  if (globalCapHit && settings) {
+    reasons.push(
+      `Global hourly limit reached (${globalSearchesLastHour}/${settings.global_hourly_cap})`,
+    );
+  }
+  if (zeroBatch) {
+    reasons.push('Missing & upgrade batch sizes are both set to 0');
+  }
+
+  return {
+    queueFull,
+    instanceCapHit,
+    globalCapHit,
+    zeroBatch,
+    lastError,
+    reasons,
+    hasHold: reasons.length > 0,
+  };
 }
 
 function formatStatusLabel(status: string | null): { text: string; className: string } {
@@ -664,7 +789,16 @@ export function DashboardView({
           </div>
         </div>
 
-        <div className="rounded-lg bg-[#111722] border border-[#1f293b] p-5 flex flex-col justify-between">
+        <div
+          className={`rounded-lg bg-[#111722] border p-5 flex flex-col justify-between ${
+            settings &&
+            settings.global_hourly_cap > 0 &&
+            (data?.global_searches_last_hour ?? 0) >= settings.global_hourly_cap &&
+            !settings.global_dry_run
+              ? 'border-amber-500/45 bg-amber-500/[0.04]'
+              : 'border-[#1f293b]'
+          }`}
+        >
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-400">
               <span>Global searches (1h)</span>
@@ -682,12 +816,31 @@ export function DashboardView({
             </span>
           </div>
           <div className="mt-2 flex items-center justify-between gap-4">
-            <div className="text-2xl font-semibold font-mono tabular-nums text-slate-100">
-              {data?.global_searches_last_hour ?? 0}
-              <span className="text-slate-500 text-lg">
-                {' '}
-                / {settings && settings.global_hourly_cap > 0 ? settings.global_hourly_cap : '∞'}
-              </span>
+            <div>
+              <div
+                className={`text-2xl font-semibold font-mono tabular-nums ${
+                  settings &&
+                  settings.global_hourly_cap > 0 &&
+                  (data?.global_searches_last_hour ?? 0) >= settings.global_hourly_cap &&
+                  !settings.global_dry_run
+                    ? 'text-amber-400'
+                    : 'text-slate-100'
+                }`}
+              >
+                {data?.global_searches_last_hour ?? 0}
+                <span className="text-slate-500 text-lg">
+                  {' '}
+                  / {settings && settings.global_hourly_cap > 0 ? settings.global_hourly_cap : '∞'}
+                </span>
+              </div>
+              {settings &&
+                settings.global_hourly_cap > 0 &&
+                (data?.global_searches_last_hour ?? 0) >= settings.global_hourly_cap &&
+                !settings.global_dry_run && (
+                  <div className="text-[11px] font-medium text-amber-400 mt-0.5">
+                    Global hourly limit reached
+                  </div>
+                )}
             </div>
             <ModeToggle
               isDryRun={Boolean(settings?.global_dry_run)}
@@ -755,7 +908,7 @@ export function DashboardView({
             No *arr instances configured yet
           </h2>
           <p className="mt-2 text-sm text-slate-400 max-w-md mx-auto">
-            Connect Radarr, Sonarr, Lidarr, Readarr, or Whisparr to start scheduling gentle missing and upgrade media hunts. New instances always start paused.
+            Connect Radarr, Sonarr, Lidarr, Chaptarr, or Whisparr to start scheduling gentle missing and upgrade media hunts. New instances always start paused.
           </p>
           <button
             type="button"
@@ -777,6 +930,13 @@ export function DashboardView({
             const isActivityOpen = Boolean(activity?.open);
             const effectiveDryRun = Boolean(settings?.global_dry_run || inst.dry_run);
             const theme = APP_THEME_BY_TYPE[inst.app_type];
+            const timerStyle = settings?.dashboard_timer_style ?? 'clock';
+            const blockState = getInstanceBlockState(
+              inst,
+              settings,
+              data?.global_searches_last_hour ?? 0,
+              effectiveDryRun,
+            );
             const targetLabel = formatSearchTargetLabel(
               inst.app_type,
               inst.search_target ?? defaultSearchTargetForApp(inst.app_type),
@@ -838,57 +998,158 @@ export function DashboardView({
                     </div>
                   </div>
 
-                  <CountdownClock
-                    enabled={inst.enabled}
-                    isBusy={isBusy}
-                    nextRunAt={inst.next_run_at}
-                    intervalMinutes={inst.interval_minutes}
-                    nowMs={nowMs}
-                    theme={theme}
-                  />
+                  {timerStyle === 'timestamp' ? (
+                    <CompactNextRun
+                      enabled={inst.enabled}
+                      isBusy={isBusy}
+                      isBlocked={blockState.hasHold}
+                      nextRunAt={inst.next_run_at}
+                      theme={theme}
+                    />
+                  ) : (
+                    <CountdownClock
+                      enabled={inst.enabled}
+                      isBusy={isBusy}
+                      isBlocked={blockState.hasHold}
+                      nextRunAt={inst.next_run_at}
+                      intervalMinutes={inst.interval_minutes}
+                      nowMs={nowMs}
+                      theme={theme}
+                    />
+                  )}
                 </div>
 
                 {/* Hairline Metrics Row */}
-                <div className="grid grid-cols-3 gap-4 py-3 border-y border-[#1f293b]">
-                  <div>
-                    <div className="inline-flex items-center gap-1 text-xs text-slate-400">
+                <div className="grid grid-cols-3 gap-3 py-3 border-y border-[#1f293b]">
+                  <div
+                    className={
+                      blockState.queueFull
+                        ? 'rounded-md bg-amber-500/10 border border-amber-500/35 px-2.5 py-1.5 -my-1.5 -ml-2'
+                        : ''
+                    }
+                  >
+                    <div
+                      className={`inline-flex items-center gap-1 text-xs ${
+                        blockState.queueFull ? 'text-amber-300 font-medium' : 'text-slate-400'
+                      }`}
+                    >
                       <span>Queue gate</span>
                       <InfoTip
                         label="Queue gate"
                         text="Active download queue items / max allowed. If the queue reaches the limit, Butlarr skips searching until downloads clear."
                       />
                     </div>
-                    <div className="mt-1 text-sm font-mono tabular-nums font-medium text-slate-100">
-                      {inst.last_queue_count !== null ? inst.last_queue_count : '—'} /{' '}
-                      {inst.max_queue_size}
+                    <div
+                      className={`mt-1 text-sm font-mono tabular-nums font-medium flex items-baseline gap-1.5 flex-wrap ${
+                        blockState.queueFull ? 'text-amber-400' : 'text-slate-100'
+                      }`}
+                    >
+                      <span>
+                        {inst.last_queue_count !== null ? inst.last_queue_count : '—'} /{' '}
+                        {inst.max_queue_size}
+                      </span>
+                      {blockState.queueFull && (
+                        <span className="text-[10px] font-sans font-semibold uppercase tracking-wider text-amber-300">
+                          Full
+                        </span>
+                      )}
                     </div>
                   </div>
-                  <div>
-                    <div className="inline-flex items-center gap-1 text-xs text-slate-400">
+
+                  <div
+                    className={
+                      blockState.instanceCapHit || blockState.globalCapHit
+                        ? 'rounded-md bg-amber-500/10 border border-amber-500/35 px-2.5 py-1.5 -my-1.5'
+                        : ''
+                    }
+                  >
+                    <div
+                      className={`inline-flex items-center gap-1 text-xs ${
+                        blockState.instanceCapHit || blockState.globalCapHit
+                          ? 'text-amber-300 font-medium'
+                          : 'text-slate-400'
+                      }`}
+                    >
                       <span>Searches (1h)</span>
                       <InfoTip
                         label="Searches in last hour"
                         text="Live searches triggered for this instance in the last 60 minutes out of its per-instance hourly cap."
                       />
                     </div>
-                    <div className="mt-1 text-sm font-mono tabular-nums font-medium text-slate-100">
-                      {inst.searches_last_hour} /{' '}
-                      {inst.hourly_search_cap > 0 ? inst.hourly_search_cap : '∞'}
+                    <div
+                      className={`mt-1 text-sm font-mono tabular-nums font-medium flex items-baseline gap-1.5 flex-wrap ${
+                        blockState.instanceCapHit || blockState.globalCapHit
+                          ? 'text-amber-400'
+                          : 'text-slate-100'
+                      }`}
+                    >
+                      <span>
+                        {inst.searches_last_hour} /{' '}
+                        {inst.hourly_search_cap > 0 ? inst.hourly_search_cap : '∞'}
+                      </span>
+                      {(blockState.instanceCapHit || blockState.globalCapHit) && (
+                        <span className="text-[10px] font-sans font-semibold uppercase tracking-wider text-amber-300">
+                          {blockState.instanceCapHit ? 'At limit' : 'Global cap'}
+                        </span>
+                      )}
                     </div>
                   </div>
-                  <div>
-                    <div className="inline-flex items-center gap-1 text-xs text-slate-400">
+
+                  <div
+                    className={
+                      blockState.zeroBatch
+                        ? 'rounded-md bg-amber-500/10 border border-amber-500/35 px-2.5 py-1.5 -my-1.5 -mr-2'
+                        : ''
+                    }
+                  >
+                    <div
+                      className={`inline-flex items-center gap-1 text-xs ${
+                        blockState.zeroBatch ? 'text-amber-300 font-medium' : 'text-slate-400'
+                      }`}
+                    >
                       <span>Batch · Cooldown</span>
                       <InfoTip
                         label="Batch and cooldown"
                         text="Items searched per cycle for missing (m) and upgrade (u) batches, followed by the cooldown wait in days (d) before re-searching the same item."
                       />
                     </div>
-                    <div className="mt-1 text-sm font-mono tabular-nums font-medium text-slate-100">
-                      {inst.missing_batch_size}m/{inst.cutoff_batch_size}u · {inst.cooldown_days}d
+                    <div
+                      className={`mt-1 text-sm font-mono tabular-nums font-medium flex items-baseline gap-1.5 flex-wrap ${
+                        blockState.zeroBatch ? 'text-amber-400' : 'text-slate-100'
+                      }`}
+                    >
+                      <span>
+                        {inst.missing_batch_size}m/{inst.cutoff_batch_size}u · {inst.cooldown_days}d
+                      </span>
+                      {blockState.zeroBatch && (
+                        <span className="text-[10px] font-sans font-semibold uppercase tracking-wider text-amber-300">
+                          Off
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>
+
+                {/* Clear Blocked / Held Callout */}
+                {blockState.hasHold && (
+                  <div className="rounded-md border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200 flex items-start gap-2">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                    <div>
+                      <span className="font-semibold text-amber-300">Search held: </span>
+                      <span>{blockState.reasons.join(' · ')}</span>
+                    </div>
+                  </div>
+                )}
+
+                {!blockState.hasHold && blockState.lastError && (
+                  <div className="rounded-md border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200 flex items-start gap-2">
+                    <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                    <div>
+                      <span className="font-semibold text-rose-300">Last cycle failed: </span>
+                      <span>{inst.last_run_message ?? 'Unable to reach *arr server.'}</span>
+                    </div>
+                  </div>
+                )}
 
                 {/* Last Run Summary */}
                 <div className="space-y-1 text-xs">

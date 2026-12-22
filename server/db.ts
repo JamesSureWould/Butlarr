@@ -9,6 +9,7 @@ import {
   type ApiVersion,
   type AppSettings,
   type AppType,
+  type DashboardTimerStyle,
   type InstanceCreateInput,
   type InstanceRecord,
   type InstanceUpdateInput,
@@ -34,6 +35,7 @@ interface RawSettingsRow {
   global_hourly_cap: number;
   request_timeout_seconds: number;
   log_retention_rows: number;
+  dashboard_timer_style?: string | null;
   updated_at: string;
 }
 
@@ -101,6 +103,7 @@ CREATE TABLE IF NOT EXISTS app_settings (
   global_hourly_cap       INTEGER NOT NULL DEFAULT 60 CHECK (global_hourly_cap >= 0),
   request_timeout_seconds INTEGER NOT NULL DEFAULT 30 CHECK (request_timeout_seconds >= 5),
   log_retention_rows      INTEGER NOT NULL DEFAULT 5000 CHECK (log_retention_rows >= 100),
+  dashboard_timer_style   TEXT NOT NULL DEFAULT 'clock' CHECK (dashboard_timer_style IN ('clock', 'timestamp')),
   updated_at              TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
@@ -109,7 +112,7 @@ INSERT OR IGNORE INTO app_settings (id) VALUES (1);
 CREATE TABLE IF NOT EXISTS instances (
   id                  INTEGER PRIMARY KEY AUTOINCREMENT,
   name                TEXT NOT NULL UNIQUE,
-  app_type            TEXT NOT NULL CHECK (app_type IN ('radarr', 'sonarr', 'lidarr', 'readarr', 'whisparr')),
+  app_type            TEXT NOT NULL CHECK (app_type IN ('radarr', 'sonarr', 'lidarr', 'chaptarr', 'readarr', 'whisparr')),
   base_url            TEXT NOT NULL,
   api_key             TEXT NOT NULL,
   api_version         TEXT NOT NULL DEFAULT 'v3' CHECK (api_version IN ('v1', 'v3', 'v5')),
@@ -311,6 +314,15 @@ export class DatabaseStore {
   }
 
   private runMigrations(): void {
+    const settingsColumns = this.db
+      .prepare('PRAGMA table_info(app_settings)')
+      .all() as { name: string }[];
+    if (!settingsColumns.some((c) => c.name === 'dashboard_timer_style')) {
+      this.db.exec(
+        "ALTER TABLE app_settings ADD COLUMN dashboard_timer_style TEXT NOT NULL DEFAULT 'clock'",
+      );
+    }
+
     const columns = this.db
       .prepare('PRAGMA table_info(instances)')
       .all() as { name: string }[];
@@ -324,12 +336,78 @@ export class DatabaseStore {
            WHEN 'sonarr' THEN sonarr_search_mode
            WHEN 'radarr' THEN 'movie'
            WHEN 'lidarr' THEN 'album'
+           WHEN 'chaptarr' THEN 'book'
            WHEN 'readarr' THEN 'book'
            WHEN 'whisparr' THEN 'both'
            ELSE 'default'
          END
          WHERE search_target = 'default'`,
       );
+    }
+
+    const instTable = this.db
+      .prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'instances'",
+      )
+      .get() as { sql?: string } | undefined;
+    if (instTable?.sql && !instTable.sql.includes("'chaptarr'")) {
+      this.db.pragma('foreign_keys = OFF');
+      const migrateInstances = this.db.transaction(() => {
+        this.db.exec(`
+          CREATE TABLE instances_new (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            name                TEXT NOT NULL UNIQUE,
+            app_type            TEXT NOT NULL CHECK (app_type IN ('radarr', 'sonarr', 'lidarr', 'chaptarr', 'readarr', 'whisparr')),
+            base_url            TEXT NOT NULL,
+            api_key             TEXT NOT NULL,
+            api_version         TEXT NOT NULL DEFAULT 'v3' CHECK (api_version IN ('v1', 'v3', 'v5')),
+            enabled             INTEGER NOT NULL DEFAULT 0,
+            dry_run             INTEGER NOT NULL DEFAULT 0,
+            sonarr_search_mode  TEXT NOT NULL DEFAULT 'episode' CHECK (sonarr_search_mode IN ('episode', 'season')),
+            whisparr_mode       TEXT NOT NULL DEFAULT 'v3' CHECK (whisparr_mode IN ('v2', 'v3')),
+            search_target       TEXT NOT NULL DEFAULT 'default',
+            selection_strategy  TEXT NOT NULL DEFAULT 'random' CHECK (selection_strategy IN ('random', 'newest_first', 'oldest_first')),
+            interval_minutes    INTEGER NOT NULL DEFAULT 30 CHECK (interval_minutes >= 1),
+            missing_batch_size  INTEGER NOT NULL DEFAULT 2 CHECK (missing_batch_size >= 0),
+            cutoff_batch_size   INTEGER NOT NULL DEFAULT 2 CHECK (cutoff_batch_size >= 0),
+            cooldown_days       INTEGER NOT NULL DEFAULT 7 CHECK (cooldown_days >= 0),
+            max_queue_size      INTEGER NOT NULL DEFAULT 10 CHECK (max_queue_size >= 0),
+            hourly_search_cap   INTEGER NOT NULL DEFAULT 20 CHECK (hourly_search_cap >= 0),
+            monitored_only      INTEGER NOT NULL DEFAULT 1,
+            skip_unreleased     INTEGER NOT NULL DEFAULT 1,
+            detected_version    TEXT,
+            last_queue_count    INTEGER,
+            last_run_at         TEXT,
+            last_run_status     TEXT,
+            last_run_message    TEXT,
+            created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+            updated_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+          );
+          INSERT INTO instances_new (
+            id, name, app_type, base_url, api_key, api_version,
+            enabled, dry_run, sonarr_search_mode, whisparr_mode, search_target,
+            selection_strategy, interval_minutes, missing_batch_size, cutoff_batch_size,
+            cooldown_days, max_queue_size, hourly_search_cap, monitored_only, skip_unreleased,
+            detected_version, last_queue_count, last_run_at, last_run_status, last_run_message,
+            created_at, updated_at
+          )
+          SELECT
+            id, name, app_type, base_url, api_key, api_version,
+            enabled, dry_run, sonarr_search_mode, whisparr_mode, search_target,
+            selection_strategy, interval_minutes, missing_batch_size, cutoff_batch_size,
+            cooldown_days, max_queue_size, hourly_search_cap, monitored_only, skip_unreleased,
+            detected_version, last_queue_count, last_run_at, last_run_status, last_run_message,
+            created_at, updated_at
+          FROM instances;
+          DROP TABLE instances;
+          ALTER TABLE instances_new RENAME TO instances;
+        `);
+      });
+      try {
+        migrateInstances();
+      } finally {
+        this.db.pragma('foreign_keys = ON');
+      }
     }
 
     const histTable = this.db
@@ -398,7 +476,7 @@ export class DatabaseStore {
     const row = this.db
       .prepare(
         `SELECT global_dry_run, global_hourly_cap, request_timeout_seconds,
-                log_retention_rows, updated_at
+                log_retention_rows, dashboard_timer_style, updated_at
          FROM app_settings
          WHERE id = 1`,
       )
@@ -410,21 +488,31 @@ export class DatabaseStore {
         global_hourly_cap: 60,
         request_timeout_seconds: 30,
         log_retention_rows: 5000,
+        dashboard_timer_style: 'clock',
         updated_at: utcNowIso(),
       };
     }
+
+    const timerStyle: DashboardTimerStyle =
+      row.dashboard_timer_style === 'timestamp' ? 'timestamp' : 'clock';
 
     return {
       global_dry_run: Boolean(row.global_dry_run),
       global_hourly_cap: row.global_hourly_cap,
       request_timeout_seconds: row.request_timeout_seconds,
       log_retention_rows: row.log_retention_rows,
+      dashboard_timer_style: timerStyle,
       updated_at: row.updated_at,
     };
   }
 
   updateSettings(patch: Partial<Omit<AppSettings, 'updated_at'>>): AppSettings {
     const current = this.getSettings();
+    const timerStyle: DashboardTimerStyle =
+      patch.dashboard_timer_style === 'timestamp' || patch.dashboard_timer_style === 'clock'
+        ? patch.dashboard_timer_style
+        : current.dashboard_timer_style;
+
     const next: AppSettings = {
       global_dry_run: patch.global_dry_run ?? current.global_dry_run,
       global_hourly_cap: Math.max(
@@ -445,6 +533,7 @@ export class DatabaseStore {
           Math.floor(patch.log_retention_rows ?? current.log_retention_rows),
         ),
       ),
+      dashboard_timer_style: timerStyle,
       updated_at: utcNowIso(),
     };
 
@@ -455,6 +544,7 @@ export class DatabaseStore {
              global_hourly_cap = ?,
              request_timeout_seconds = ?,
              log_retention_rows = ?,
+             dashboard_timer_style = ?,
              updated_at = ?
          WHERE id = 1`,
       )
@@ -463,6 +553,7 @@ export class DatabaseStore {
         next.global_hourly_cap,
         next.request_timeout_seconds,
         next.log_retention_rows,
+        next.dashboard_timer_style,
         next.updated_at,
       );
 

@@ -1330,6 +1330,186 @@ export class ReadarrClient extends BaseArrClient {
   }
 }
 
+function detectChaptarrFormat(
+  record: Record<string, unknown>,
+): 'audiobook' | 'ebook' | 'unknown' {
+  const stringHints = [
+    record.mediaType,
+    record.bookType,
+    record.format,
+    record.mediaFormat,
+  ]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .map((v) => v.toLowerCase());
+
+  for (const hint of stringHints) {
+    if (hint.includes('audio')) return 'audiobook';
+    if (hint.includes('ebook') || hint.includes('epub') || hint.includes('text')) {
+      return 'ebook';
+    }
+  }
+
+  if (typeof record.isEbook === 'boolean') {
+    return record.isEbook ? 'ebook' : 'audiobook';
+  }
+  if (typeof record.isAudiobook === 'boolean') {
+    return record.isAudiobook ? 'audiobook' : 'ebook';
+  }
+
+  if (Array.isArray(record.editions) && record.editions.length > 0) {
+    let sawAudio = false;
+    let sawEbook = false;
+    for (const rawEd of record.editions) {
+      if (!rawEd || typeof rawEd !== 'object' || Array.isArray(rawEd)) continue;
+      const ed = rawEd as Record<string, unknown>;
+      const fmt = typeof ed.format === 'string' ? ed.format.toLowerCase() : '';
+      const mt = typeof ed.mediaType === 'string' ? ed.mediaType.toLowerCase() : '';
+      if (fmt.includes('audio') || mt.includes('audio') || ed.isEbook === false) {
+        sawAudio = true;
+      } else if (fmt.includes('ebook') || fmt.includes('epub') || ed.isEbook === true) {
+        sawEbook = true;
+      }
+    }
+    if (sawAudio && !sawEbook) return 'audiobook';
+    if (sawEbook && !sawAudio) return 'ebook';
+  }
+
+  if (
+    (typeof record.narrator === 'string' && record.narrator.trim().length > 0) ||
+    (typeof record.duration === 'number' && record.duration > 0)
+  ) {
+    return 'audiobook';
+  }
+
+  return 'unknown';
+}
+
+export class ChaptarrClient extends ReadarrClient {
+  override readonly appType: AppType = 'chaptarr';
+  private readonly chaptarrTarget: 'book' | 'ebooks' | 'audiobooks' | 'author';
+
+  constructor(config: BaseClientConfig & { searchTarget?: SearchTarget }) {
+    super(config);
+    this.chaptarrTarget =
+      config.searchTarget === 'ebooks' ||
+      config.searchTarget === 'audiobooks' ||
+      config.searchTarget === 'author'
+        ? config.searchTarget
+        : 'book';
+  }
+
+  private filterByFormat(records: Record<string, unknown>[]): Record<string, unknown>[] {
+    if (this.chaptarrTarget !== 'ebooks' && this.chaptarrTarget !== 'audiobooks') {
+      return records;
+    }
+    const desired = this.chaptarrTarget === 'audiobooks' ? 'audiobook' : 'ebook';
+    const opposite = desired === 'audiobook' ? 'ebook' : 'audiobook';
+    const explicitMatches = records.filter((rec) => detectChaptarrFormat(rec) === desired);
+    if (explicitMatches.length > 0) {
+      return explicitMatches;
+    }
+    return records.filter((rec) => detectChaptarrFormat(rec) !== opposite);
+  }
+
+  override async getMissing(options: WantedQueryOptions): Promise<MediaItem[]> {
+    return this.collectPaginatedWanted(
+      '/wanted/missing',
+      options,
+      (records) => this.parseBooksFiltered(records),
+      this.chaptarrWantedParams(options.monitoredOnly),
+    );
+  }
+
+  override async getCutoffUnmet(options: WantedQueryOptions): Promise<MediaItem[]> {
+    return this.collectPaginatedWanted(
+      '/wanted/cutoff',
+      options,
+      (records) => this.parseBooksFiltered(records),
+      this.chaptarrWantedParams(options.monitoredOnly),
+    );
+  }
+
+  private chaptarrWantedParams(monitoredOnly: boolean): Record<string, string> {
+    const params: Record<string, string> = { includeAuthor: 'true' };
+    if (monitoredOnly) params.monitored = 'true';
+    return params;
+  }
+
+  private parseBooksFiltered(records: Record<string, unknown>[]): MediaItem[] {
+    const filtered = this.filterByFormat(records);
+    if (this.chaptarrTarget === 'author') {
+      const grouped = new Map<string, MediaItem>();
+      for (const book of filtered) {
+        const authorId = book.authorId;
+        if (typeof authorId !== 'number') continue;
+        const key = `author:${authorId}`;
+        const relMs = parseIsoTimestamp(book.releaseDate);
+        const existing = grouped.get(key);
+        if (existing) {
+          if (relMs !== null && (existing.sortDate === null || relMs > existing.sortDate)) {
+            existing.sortDate = relMs;
+          }
+          continue;
+        }
+        const author =
+          book.author && typeof book.author === 'object'
+            ? (book.author as Record<string, unknown>)
+            : {};
+        const authorName =
+          typeof author.authorName === 'string' && author.authorName.trim()
+            ? author.authorName.trim()
+            : `Author #${authorId}`;
+
+        grouped.set(key, {
+          externalId: key,
+          mediaType: 'author',
+          title: authorName,
+          sortDate: relMs,
+          rawId: authorId,
+          parentId: String(authorId),
+          seasonNumber: null,
+        });
+      }
+      return Array.from(grouped.values());
+    }
+
+    const items: MediaItem[] = [];
+    for (const book of filtered) {
+      const bookId = book.id;
+      if (typeof bookId !== 'number') continue;
+      const author =
+        book.author && typeof book.author === 'object'
+          ? (book.author as Record<string, unknown>)
+          : {};
+      const authorName =
+        typeof author.authorName === 'string' && author.authorName.trim()
+          ? author.authorName.trim()
+          : typeof book.authorTitle === 'string'
+            ? book.authorTitle.trim()
+            : '';
+      const bookTitle =
+        typeof book.title === 'string' && book.title.trim()
+          ? book.title.trim()
+          : `Book #${bookId}`;
+      const title =
+        authorName && !authorName.toLowerCase().endsWith(bookTitle.toLowerCase())
+          ? `${authorName} - ${bookTitle}`
+          : bookTitle;
+
+      items.push({
+        externalId: String(bookId),
+        mediaType: 'book',
+        title,
+        sortDate: parseIsoTimestamp(book.releaseDate),
+        rawId: bookId,
+        parentId: typeof book.authorId === 'number' ? String(book.authorId) : null,
+        seasonNumber: null,
+      });
+    }
+    return items;
+  }
+}
+
 function detectWhisparrItemType(record: Record<string, unknown>): 'movie' | 'scene' {
   const rawType = typeof record.itemType === 'string' ? record.itemType.toLowerCase() : '';
   if (rawType === 'movie') return 'movie';
@@ -1511,6 +1691,11 @@ export function createArrClient(
       });
     case 'lidarr':
       return new LidarrClient({
+        ...common,
+        searchTarget: instance.search_target,
+      });
+    case 'chaptarr':
+      return new ChaptarrClient({
         ...common,
         searchTarget: instance.search_target,
       });

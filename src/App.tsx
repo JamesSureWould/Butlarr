@@ -4,6 +4,7 @@ import {
   Server,
   History,
   Terminal,
+  Settings,
   Plus,
   Menu,
   X,
@@ -13,9 +14,10 @@ import { DashboardView } from './components/DashboardView';
 import { InstancesView } from './components/InstancesView';
 import { HistoryView } from './components/HistoryView';
 import { LogsView } from './components/LogsView';
+import { SettingsView } from './components/SettingsView';
 import type { DashboardData, Instance } from './types';
 
-type TabId = 'dashboard' | 'instances' | 'history' | 'logs';
+type TabId = 'dashboard' | 'instances' | 'history' | 'logs' | 'settings';
 
 const NAV_ITEMS: { id: TabId; label: string; subtitle: string; icon: typeof LayoutDashboard }[] = [
   {
@@ -27,7 +29,7 @@ const NAV_ITEMS: { id: TabId; label: string; subtitle: string; icon: typeof Layo
   {
     id: 'instances',
     label: 'Instances',
-    subtitle: 'Configure Radarr, Sonarr, Lidarr, Readarr, and Whisparr connections.',
+    subtitle: 'Configure Radarr, Sonarr, Lidarr, Chaptarr, and Whisparr connections.',
     icon: Server,
   },
   {
@@ -41,6 +43,12 @@ const NAV_ITEMS: { id: TabId; label: string; subtitle: string; icon: typeof Layo
     label: 'Live Logs',
     subtitle: 'Structured application logs persisted in SQLite with automatic API-key redaction.',
     icon: Terminal,
+  },
+  {
+    id: 'settings',
+    label: 'Settings',
+    subtitle: 'Customize dashboard display preferences, global safety caps, and log retention.',
+    icon: Settings,
   },
 ];
 
@@ -248,6 +256,15 @@ export default function App() {
           {activeTab === 'history' && <HistoryView instances={instances} />}
 
           {activeTab === 'logs' && <LogsView instances={instances} />}
+
+          {activeTab === 'settings' && (
+            <SettingsView
+              settings={dashboardData?.settings ?? null}
+              onSettingsUpdated={(updated) =>
+                setDashboardData((prev) => (prev ? { ...prev, settings: updated } : prev))
+              }
+            />
+          )}
         </main>
       </div>
     </div>

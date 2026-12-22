@@ -15,6 +15,7 @@ import {
   DEFAULT_SEARCH_TARGET_BY_APP,
   type ApiVersion,
   type AppType,
+  type DashboardTimerStyle,
   type InstanceCreateInput,
   type InstanceRecord,
   type InstanceUpdateInput,
@@ -156,6 +157,7 @@ async function startServer(): Promise<void> {
       global_hourly_cap?: number;
       request_timeout_seconds?: number;
       log_retention_rows?: number;
+      dashboard_timer_style?: DashboardTimerStyle;
     } = {};
 
     const dryRun = parseOptionalBoolean(body.global_dry_run);
@@ -170,10 +172,14 @@ async function startServer(): Promise<void> {
     const retention = parseOptionalNumber(body.log_retention_rows);
     if (retention !== undefined) patch.log_retention_rows = retention;
 
+    if (body.dashboard_timer_style === 'clock' || body.dashboard_timer_style === 'timestamp') {
+      patch.dashboard_timer_style = body.dashboard_timer_style;
+    }
+
     const updated = store.updateSettings(patch);
     logger.info(
       'settings',
-      `Updated global settings (dry_run=${updated.global_dry_run}, hourly_cap=${updated.global_hourly_cap}, timeout=${updated.request_timeout_seconds}s)`,
+      `Updated global settings (dry_run=${updated.global_dry_run}, hourly_cap=${updated.global_hourly_cap}, timeout=${updated.request_timeout_seconds}s, timer=${updated.dashboard_timer_style})`,
     );
     res.json(updated);
   });
@@ -187,7 +193,10 @@ async function startServer(): Promise<void> {
   app.post('/api/instances', (req: Request, res: Response) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     if (!isAppType(body.app_type)) {
-      res.status(400).json({ error: 'Valid app_type is required (radarr, sonarr, lidarr, readarr, whisparr).' });
+      res.status(400).json({
+        error:
+          'Valid app_type is required (radarr, sonarr, lidarr, chaptarr, readarr, whisparr).',
+      });
       return;
     }
     if (typeof body.name !== 'string' || !body.name.trim()) {

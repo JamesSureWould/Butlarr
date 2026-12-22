@@ -1,4 +1,4 @@
-export type AppType = 'radarr' | 'sonarr' | 'lidarr' | 'readarr' | 'whisparr';
+export type AppType = 'radarr' | 'sonarr' | 'lidarr' | 'chaptarr' | 'readarr' | 'whisparr';
 export type ApiVersion = 'v1' | 'v3' | 'v5';
 export type SonarrSearchMode = 'episode' | 'season';
 export type WhisparrMode = 'v2' | 'v3';
@@ -11,6 +11,8 @@ export type SearchTarget =
   | 'songs'
   | 'artist'
   | 'book'
+  | 'ebooks'
+  | 'audiobooks'
   | 'author'
   | 'both'
   | 'scenes'
@@ -34,6 +36,7 @@ export const APP_TYPES: readonly AppType[] = [
   'radarr',
   'sonarr',
   'lidarr',
+  'chaptarr',
   'readarr',
   'whisparr',
 ];
@@ -42,6 +45,7 @@ export const DEFAULT_API_VERSION_BY_APP: Record<AppType, ApiVersion> = {
   radarr: 'v3',
   sonarr: 'v3',
   lidarr: 'v1',
+  chaptarr: 'v1',
   readarr: 'v1',
   whisparr: 'v3',
 };
@@ -50,6 +54,7 @@ export const ALLOWED_API_VERSIONS_BY_APP: Record<AppType, readonly ApiVersion[]>
   radarr: ['v3'],
   sonarr: ['v3', 'v5'],
   lidarr: ['v1'],
+  chaptarr: ['v1'],
   readarr: ['v1'],
   whisparr: ['v3'],
 };
@@ -58,6 +63,7 @@ export const DEFAULT_SEARCH_TARGET_BY_APP: Record<AppType, SearchTarget> = {
   radarr: 'movie',
   sonarr: 'episode',
   lidarr: 'album',
+  chaptarr: 'book',
   readarr: 'book',
   whisparr: 'both',
 };
@@ -66,15 +72,19 @@ export const ALLOWED_SEARCH_TARGETS_BY_APP: Record<AppType, readonly SearchTarge
   radarr: ['movie'],
   sonarr: ['episode', 'season', 'series'],
   lidarr: ['album', 'songs', 'artist'],
+  chaptarr: ['book', 'ebooks', 'audiobooks', 'author'],
   readarr: ['book', 'author'],
   whisparr: ['both', 'scenes', 'movies'],
 };
+
+export type DashboardTimerStyle = 'clock' | 'timestamp';
 
 export interface AppSettings {
   global_dry_run: boolean;
   global_hourly_cap: number;
   request_timeout_seconds: number;
   log_retention_rows: number;
+  dashboard_timer_style: DashboardTimerStyle;
   updated_at: string;
 }
 

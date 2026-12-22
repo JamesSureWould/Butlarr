@@ -49,7 +49,7 @@ const DEFAULT_FORM: InstanceFormPayload = {
 };
 
 function defaultVersionForApp(appType: AppType): ApiVersion {
-  if (appType === 'lidarr' || appType === 'readarr') return 'v1';
+  if (appType === 'lidarr' || appType === 'chaptarr' || appType === 'readarr') return 'v1';
   return 'v3';
 }
 
@@ -347,8 +347,11 @@ export function InstancesView({
                 <option value="radarr">Radarr (/api/v3 · Movies)</option>
                 <option value="sonarr">Sonarr (/api/v3 or /api/v5)</option>
                 <option value="lidarr">Lidarr (/api/v1 · Music)</option>
-                <option value="readarr">Readarr (/api/v1 · Books)</option>
+                <option value="chaptarr">Chaptarr (/api/v1 · Ebooks &amp; Audiobooks)</option>
                 <option value="whisparr">Whisparr (/api/v3 · Movies &amp; Scenes)</option>
+                {form.app_type === 'readarr' && (
+                  <option value="readarr">Readarr (Legacy /api/v1)</option>
+                )}
               </select>
             </label>
 
@@ -357,7 +360,7 @@ export function InstancesView({
                 API version
                 <InfoTip
                   label="API version"
-                  text="API path prefix used by this app. Lidarr and Readarr use v1; Radarr and Whisparr use v3; Sonarr supports v3 (Sonarr v4) and v5."
+                  text="API path prefix used by this app. Lidarr and Chaptarr use v1; Radarr and Whisparr use v3; Sonarr supports v3 (Sonarr v4) and v5."
                 />
               </span>
               <select
@@ -368,7 +371,9 @@ export function InstancesView({
                 disabled={form.app_type !== 'sonarr'}
                 className="w-full rounded-md bg-[#0b1019] border border-[#28354d] px-3 py-2 text-sm font-mono text-slate-100 focus:outline-none focus:border-sky-400 disabled:opacity-60"
               >
-                {form.app_type === 'lidarr' || form.app_type === 'readarr' ? (
+                {form.app_type === 'lidarr' ||
+                form.app_type === 'chaptarr' ||
+                form.app_type === 'readarr' ? (
                   <option value="v1">v1</option>
                 ) : form.app_type === 'sonarr' ? (
                   <>

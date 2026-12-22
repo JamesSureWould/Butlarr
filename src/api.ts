@@ -40,7 +40,11 @@ export const api = {
     patch: Partial<
       Pick<
         AppSettings,
-        'global_dry_run' | 'global_hourly_cap' | 'request_timeout_seconds'
+        | 'global_dry_run'
+        | 'global_hourly_cap'
+        | 'request_timeout_seconds'
+        | 'log_retention_rows'
+        | 'dashboard_timer_style'
       >
     >,
   ) =>

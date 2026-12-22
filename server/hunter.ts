@@ -22,6 +22,7 @@ function expectedMediaType(instance: InstanceRecord): MediaType | null {
       return 'episode';
     case 'lidarr':
       return instance.search_target === 'artist' ? 'artist' : 'album';
+    case 'chaptarr':
     case 'readarr':
       return instance.search_target === 'author' ? 'author' : 'book';
     case 'whisparr':
@@ -41,6 +42,7 @@ function plannedCommandName(instance: InstanceRecord, item: MediaItem): string {
       return item.mediaType === 'season' ? 'SeasonSearch' : 'EpisodeSearch';
     case 'lidarr':
       return item.mediaType === 'artist' ? 'ArtistSearch' : 'AlbumSearch';
+    case 'chaptarr':
     case 'readarr':
       return item.mediaType === 'author' ? 'AuthorSearch' : 'BookSearch';
     case 'whisparr':

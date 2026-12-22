@@ -1,4 +1,4 @@
-export type AppType = 'radarr' | 'sonarr' | 'lidarr' | 'readarr' | 'whisparr';
+export type AppType = 'radarr' | 'sonarr' | 'lidarr' | 'chaptarr' | 'readarr' | 'whisparr';
 export type ApiVersion = 'v1' | 'v3' | 'v5';
 export type SonarrSearchMode = 'episode' | 'season';
 export type WhisparrMode = 'v2' | 'v3';
@@ -11,6 +11,8 @@ export type SearchTarget =
   | 'songs'
   | 'artist'
   | 'book'
+  | 'ebooks'
+  | 'audiobooks'
   | 'author'
   | 'both'
   | 'scenes'
@@ -55,6 +57,12 @@ export const APP_THEME_BY_TYPE: Record<AppType, AppTheme> = {
     cardBorder: 'border-emerald-500/30',
     clockStroke: '#34d399',
     subtleBg: 'bg-emerald-500/[0.03]',
+  },
+  chaptarr: {
+    accentText: 'text-violet-400',
+    cardBorder: 'border-violet-500/30',
+    clockStroke: '#a78bfa',
+    subtleBg: 'bg-violet-500/[0.03]',
   },
   readarr: {
     accentText: 'text-violet-400',
@@ -126,6 +134,32 @@ export const SEARCH_TARGET_OPTIONS_BY_APP: Record<AppType, SearchTargetOption[]>
       hint: 'Deduplicates wanted albums by artist and runs a full ArtistSearch.',
     },
   ],
+  chaptarr: [
+    {
+      value: 'book',
+      label: 'Ebooks & Audiobooks (BookSearch)',
+      shortLabel: 'Ebooks & audiobooks',
+      hint: 'Searches for all missing or upgrade-eligible ebooks and audiobooks in Chaptarr.',
+    },
+    {
+      value: 'ebooks',
+      label: 'Ebooks only (BookSearch)',
+      shortLabel: 'Ebooks only',
+      hint: 'Targets missing or upgrade-eligible ebooks only (skips audiobooks when format metadata is present).',
+    },
+    {
+      value: 'audiobooks',
+      label: 'Audiobooks only (BookSearch)',
+      shortLabel: 'Audiobooks only',
+      hint: 'Targets missing or upgrade-eligible audiobooks only (skips ebooks when format metadata is present).',
+    },
+    {
+      value: 'author',
+      label: 'Whole Authors (AuthorSearch)',
+      shortLabel: 'Authors',
+      hint: 'Deduplicates wanted books by author and triggers an AuthorSearch.',
+    },
+  ],
   readarr: [
     {
       value: 'book',
@@ -172,11 +206,14 @@ export function formatSearchTargetLabel(appType: AppType, target: SearchTarget):
   return found ? found.shortLabel : target;
 }
 
+export type DashboardTimerStyle = 'clock' | 'timestamp';
+
 export interface AppSettings {
   global_dry_run: boolean;
   global_hourly_cap: number;
   request_timeout_seconds: number;
   log_retention_rows: number;
+  dashboard_timer_style: DashboardTimerStyle;
   updated_at: string;
 }
 
