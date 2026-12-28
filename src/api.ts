@@ -1,6 +1,8 @@
 import type {
   AddedMovieResult,
+  AddedSeriesResult,
   AddMoviePayload,
+  AddSeriesPayload,
   AppSettings,
   DashboardData,
   Instance,
@@ -17,6 +19,7 @@ import type {
   ScheduleRulePayload,
   SchedulesResponse,
   SearchHistoryEntry,
+  SeriesLookupResponse,
   TestConnectionResponse,
   TriggerMovieSearchResponse,
 } from './types';
@@ -223,6 +226,31 @@ export const api = {
   ) =>
     apiRequest<TriggerMovieSearchResponse>(
       `/api/instances/${instanceId}/movies/${movieId}/search`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ title, pass_type: passType }),
+      },
+    ),
+
+  lookupSeries: (instanceId: number, query: string) =>
+    apiRequest<SeriesLookupResponse>(
+      `/api/instances/${instanceId}/lookup/series?q=${encodeURIComponent(query)}`,
+    ),
+
+  addSeries: (instanceId: number, payload: AddSeriesPayload) =>
+    apiRequest<{ series: AddedSeriesResult }>(`/api/instances/${instanceId}/series`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  triggerLibrarySeriesSearch: (
+    instanceId: number,
+    seriesId: number,
+    title?: string,
+    passType: PassType = 'missing',
+  ) =>
+    apiRequest<TriggerMovieSearchResponse>(
+      `/api/instances/${instanceId}/series/${seriesId}/search`,
       {
         method: 'POST',
         body: JSON.stringify({ title, pass_type: passType }),

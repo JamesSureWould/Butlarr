@@ -2,7 +2,13 @@ import 'dotenv/config';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type Request, type Response } from 'express';
-import { ArrApiError, ArrClientError, RadarrClient, createArrClient } from './server/arrClient.ts';
+import {
+  ArrApiError,
+  ArrClientError,
+  RadarrClient,
+  SonarrClient,
+  createArrClient,
+} from './server/arrClient.ts';
 import { DatabaseStore } from './server/db.ts';
 import { HuntingEngine } from './server/hunter.ts';
 import { AppLogger } from './server/logger.ts';
@@ -15,6 +21,8 @@ import {
   DEFAULT_API_VERSION_BY_APP,
   DEFAULT_SEARCH_TARGET_BY_APP,
   RADARR_MINIMUM_AVAILABILITIES,
+  SONARR_MONITOR_OPTIONS,
+  SONARR_SERIES_TYPES,
   type ApiVersion,
   type AppType,
   type DashboardTimerStyle,
@@ -31,7 +39,9 @@ import {
   type ScheduleRuleUpdateInput,
   type SearchTarget,
   type SelectionStrategy,
+  type SonarrMonitorOption,
   type SonarrSearchMode,
+  type SonarrSeriesType,
   type WhisparrMode,
 } from './server/types.ts';
 
@@ -129,6 +139,20 @@ function isRadarrAvailability(val: unknown): val is RadarrMinimumAvailability {
   return (
     typeof val === 'string' &&
     (RADARR_MINIMUM_AVAILABILITIES as readonly string[]).includes(val)
+  );
+}
+
+function isSonarrMonitorOption(val: unknown): val is SonarrMonitorOption {
+  return (
+    typeof val === 'string' &&
+    (SONARR_MONITOR_OPTIONS as readonly string[]).includes(val)
+  );
+}
+
+function isSonarrSeriesType(val: unknown): val is SonarrSeriesType {
+  return (
+    typeof val === 'string' &&
+    (SONARR_SERIES_TYPES as readonly string[]).includes(val)
   );
 }
 
@@ -994,7 +1018,7 @@ async function startServer(): Promise<void> {
     res.json({ deleted: true, id });
   });
 
-  // Search & Quick-Add (Radarr Proof of Concept)
+  // Search & Quick-Add (Radarr & Sonarr)
   app.get('/api/instances/:id/add-options', async (req: Request, res: Response) => {
     const id = parseIdParam(String(req.params.id));
     if (id === null) {
@@ -1007,9 +1031,9 @@ async function startServer(): Promise<void> {
       res.status(404).json({ error: 'Instance not found.' });
       return;
     }
-    if (inst.app_type !== 'radarr') {
+    if (inst.app_type !== 'radarr' && inst.app_type !== 'sonarr') {
       res.status(400).json({
-        error: 'Quick-add options are currently supported for Radarr instances.',
+        error: 'Quick-add options are currently supported for Radarr and Sonarr instances.',
       });
       return;
     }
@@ -1017,8 +1041,8 @@ async function startServer(): Promise<void> {
     logger.registerSecret(inst.api_key);
     const settings = store.getSettings();
     const client = createArrClient(inst, settings.request_timeout_seconds, logger);
-    if (!(client instanceof RadarrClient)) {
-      res.status(400).json({ error: 'Instance is not a Radarr client.' });
+    if (!(client instanceof RadarrClient) && !(client instanceof SonarrClient)) {
+      res.status(400).json({ error: 'Instance does not support quick-add options.' });
       return;
     }
 
@@ -1044,10 +1068,14 @@ async function startServer(): Promise<void> {
         minimum_availability: saved?.minimum_availability ?? ('released' as const),
         monitored: saved ? saved.monitored : true,
         search_on_add: saved ? saved.search_on_add : true,
+        sonarr_monitor: saved?.sonarr_monitor ?? ('all' as const),
+        sonarr_series_type: saved?.sonarr_series_type ?? ('standard' as const),
+        sonarr_season_folder: saved ? saved.sonarr_season_folder : true,
       };
 
       res.json({
         instance_id: inst.id,
+        app_type: inst.app_type,
         root_folders: rootFolders,
         quality_profiles: qualityProfiles,
         defaults: effectiveDefaults,
@@ -1057,7 +1085,7 @@ async function startServer(): Promise<void> {
       const message =
         err instanceof ArrClientError || err instanceof Error
           ? err.message
-          : 'Failed to load Radarr root folders and quality profiles.';
+          : `Failed to load ${inst.app_type} root folders and quality profiles.`;
       logger.warning(
         'search',
         `Failed to load add options for "${inst.name}": ${message}`,
@@ -1079,9 +1107,9 @@ async function startServer(): Promise<void> {
       res.status(404).json({ error: 'Instance not found.' });
       return;
     }
-    if (inst.app_type !== 'radarr') {
+    if (inst.app_type !== 'radarr' && inst.app_type !== 'sonarr') {
       res.status(400).json({
-        error: 'Quick-add defaults are currently supported for Radarr instances.',
+        error: 'Quick-add defaults are currently supported for Radarr and Sonarr instances.',
       });
       return;
     }
@@ -1100,13 +1128,20 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const availability: RadarrMinimumAvailability = isRadarrAvailability(
+    const availability: RadarrMinimumAvailability | undefined = isRadarrAvailability(
       body.minimum_availability,
     )
       ? body.minimum_availability
-      : 'released';
+      : undefined;
     const monitored = parseOptionalBoolean(body.monitored) ?? true;
     const searchOnAdd = parseOptionalBoolean(body.search_on_add) ?? true;
+    const sonarrMonitor = isSonarrMonitorOption(body.sonarr_monitor)
+      ? body.sonarr_monitor
+      : undefined;
+    const sonarrSeriesType = isSonarrSeriesType(body.sonarr_series_type)
+      ? body.sonarr_series_type
+      : undefined;
+    const sonarrSeasonFolder = parseOptionalBoolean(body.sonarr_season_folder);
 
     try {
       const saved = store.upsertInstanceAddDefaults(inst.id, {
@@ -1115,6 +1150,9 @@ async function startServer(): Promise<void> {
         minimum_availability: availability,
         monitored,
         search_on_add: searchOnAdd,
+        sonarr_monitor: sonarrMonitor,
+        sonarr_series_type: sonarrSeriesType,
+        sonarr_season_folder: sonarrSeasonFolder,
       });
       logger.info(
         'search',
@@ -1351,6 +1389,245 @@ async function startServer(): Promise<void> {
         err instanceof ArrClientError || err instanceof Error
           ? err.message
           : 'Failed to trigger MoviesSearch on Radarr.';
+      logger.warning(
+        'search',
+        `${actionLabel} failed for "${titleLabel}" on "${inst.name}": ${message}`,
+        inst.id,
+      );
+      res.status(502).json({ error: message });
+    }
+  });
+
+  // Search & Quick-Add: Sonarr TV Series
+  app.get('/api/instances/:id/lookup/series', async (req: Request, res: Response) => {
+    const id = parseIdParam(String(req.params.id));
+    if (id === null) {
+      res.status(400).json({ error: 'Invalid instance ID.' });
+      return;
+    }
+
+    const inst = store.getInstance(id);
+    if (!inst) {
+      res.status(404).json({ error: 'Instance not found.' });
+      return;
+    }
+    if (inst.app_type !== 'sonarr') {
+      res.status(400).json({ error: 'TV series lookup requires a Sonarr instance.' });
+      return;
+    }
+
+    const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (!query) {
+      res.status(400).json({ error: 'Enter a show title, TVDB ID, or IMDb ID to search.' });
+      return;
+    }
+    if (query.length > 200) {
+      res.status(400).json({ error: 'Search query must be 200 characters or fewer.' });
+      return;
+    }
+
+    logger.registerSecret(inst.api_key);
+    const settings = store.getSettings();
+    const client = createArrClient(inst, settings.request_timeout_seconds, logger);
+    if (!(client instanceof SonarrClient)) {
+      res.status(400).json({ error: 'Instance is not a Sonarr client.' });
+      return;
+    }
+
+    try {
+      const results = await client.lookupSeries(query);
+      res.json({
+        instance_id: inst.id,
+        query,
+        results,
+      });
+    } catch (err) {
+      const message =
+        err instanceof ArrClientError || err instanceof Error
+          ? err.message
+          : 'Series lookup failed on Sonarr.';
+      logger.warning(
+        'search',
+        `Series lookup "${query}" failed on "${inst.name}": ${message}`,
+        inst.id,
+      );
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.post('/api/instances/:id/series', async (req: Request, res: Response) => {
+    const id = parseIdParam(String(req.params.id));
+    if (id === null) {
+      res.status(400).json({ error: 'Invalid instance ID.' });
+      return;
+    }
+
+    const inst = store.getInstance(id);
+    if (!inst) {
+      res.status(404).json({ error: 'Instance not found.' });
+      return;
+    }
+    if (inst.app_type !== 'sonarr') {
+      res.status(400).json({ error: 'Adding TV series requires a Sonarr instance.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const tvdbId = parseOptionalNumber(body.tvdb_id);
+    if (tvdbId === undefined || !Number.isSafeInteger(tvdbId) || tvdbId <= 0) {
+      res.status(400).json({ error: 'A valid numeric tvdb_id is required.' });
+      return;
+    }
+
+    const rootFolderPath =
+      typeof body.root_folder_path === 'string' ? body.root_folder_path.trim() : '';
+    if (!rootFolderPath || rootFolderPath.length > 512) {
+      res.status(400).json({ error: 'A valid root_folder_path is required.' });
+      return;
+    }
+
+    const qualityProfileId = parseOptionalNumber(body.quality_profile_id);
+    if (
+      qualityProfileId === undefined ||
+      !Number.isSafeInteger(qualityProfileId) ||
+      qualityProfileId <= 0
+    ) {
+      res.status(400).json({ error: 'A valid quality_profile_id is required.' });
+      return;
+    }
+
+    const monitor: SonarrMonitorOption = isSonarrMonitorOption(body.monitor)
+      ? body.monitor
+      : 'all';
+    const seriesType: SonarrSeriesType = isSonarrSeriesType(body.series_type)
+      ? body.series_type
+      : 'standard';
+    const seasonFolder = parseOptionalBoolean(body.season_folder) ?? true;
+    const monitored = parseOptionalBoolean(body.monitored) ?? true;
+    const searchOnAdd = parseOptionalBoolean(body.search_on_add) ?? true;
+
+    logger.registerSecret(inst.api_key);
+    const settings = store.getSettings();
+    const client = createArrClient(inst, settings.request_timeout_seconds, logger);
+    if (!(client instanceof SonarrClient)) {
+      res.status(400).json({ error: 'Instance is not a Sonarr client.' });
+      return;
+    }
+
+    try {
+      const added = await client.addSeries({
+        tvdb_id: tvdbId,
+        root_folder_path: rootFolderPath,
+        quality_profile_id: qualityProfileId,
+        monitor,
+        series_type: seriesType,
+        season_folder: seasonFolder,
+        monitored,
+        search_on_add: searchOnAdd,
+      });
+
+      const titleLabel = added.year ? `${added.title} (${added.year})` : added.title;
+      logger.info(
+        'search',
+        `Added series "${titleLabel}" (TVDB #${added.tvdb_id}) to "${inst.name}"${added.search_triggered ? ' and triggered missing episode search' : ''}`,
+        inst.id,
+      );
+
+      if (added.search_triggered && added.library_series_id > 0) {
+        store.recordSearch({
+          instance_id: inst.id,
+          media_type: 'series',
+          external_id: `series:${added.library_series_id}`,
+          parent_id: String(added.library_series_id),
+          title: titleLabel,
+          pass_type: 'missing',
+          command_name: 'SeriesSearch',
+          is_dry_run: false,
+          status: 'triggered',
+        });
+      }
+
+      res.status(201).json({ series: added });
+    } catch (err) {
+      const message =
+        err instanceof ArrClientError || err instanceof Error
+          ? err.message
+          : 'Failed to add series to Sonarr.';
+      logger.warning(
+        'search',
+        `Failed to add TVDB #${tvdbId} to "${inst.name}": ${message}`,
+        inst.id,
+      );
+      if (err instanceof ArrApiError && (err.statusCode === 400 || err.statusCode === 409)) {
+        res.status(err.statusCode).json({ error: message });
+        return;
+      }
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.post('/api/instances/:id/series/:seriesId/search', async (req: Request, res: Response) => {
+    const id = parseIdParam(String(req.params.id));
+    const seriesId = parseIdParam(String(req.params.seriesId));
+    if (id === null || seriesId === null) {
+      res.status(400).json({ error: 'Invalid instance or series ID.' });
+      return;
+    }
+
+    const inst = store.getInstance(id);
+    if (!inst) {
+      res.status(404).json({ error: 'Instance not found.' });
+      return;
+    }
+    if (inst.app_type !== 'sonarr') {
+      res.status(400).json({ error: 'Series search requires a Sonarr instance.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawTitle = typeof body.title === 'string' ? body.title.trim().slice(0, 200) : '';
+    const titleLabel = rawTitle || `Series #${seriesId}`;
+    const passType: PassType = body.pass_type === 'cutoff' ? 'cutoff' : 'missing';
+    const actionLabel = passType === 'cutoff' ? 'Manual Series Upgrade' : 'Manual Series Search';
+
+    logger.registerSecret(inst.api_key);
+    const settings = store.getSettings();
+    const client = createArrClient(inst, settings.request_timeout_seconds, logger);
+    if (!(client instanceof SonarrClient)) {
+      res.status(400).json({ error: 'Instance is not a Sonarr client.' });
+      return;
+    }
+
+    try {
+      const cmd = await client.triggerSeriesSearchById(seriesId);
+      store.recordSearch({
+        instance_id: inst.id,
+        media_type: 'series',
+        external_id: `series:${seriesId}`,
+        parent_id: String(seriesId),
+        title: titleLabel,
+        pass_type: passType,
+        command_name: cmd.commandName,
+        is_dry_run: false,
+        status: 'triggered',
+      });
+      logger.info(
+        'search',
+        `${actionLabel}: triggered ${cmd.commandName} for "${titleLabel}" on "${inst.name}"${cmd.commandId ? ` (command #${cmd.commandId})` : ''}`,
+        inst.id,
+      );
+      res.json({
+        ok: true,
+        command_name: cmd.commandName,
+        command_id: cmd.commandId,
+        status: cmd.status,
+        pass_type: passType,
+      });
+    } catch (err) {
+      const message =
+        err instanceof ArrClientError || err instanceof Error
+          ? err.message
+          : 'Failed to trigger SeriesSearch on Sonarr.';
       logger.warning(
         'search',
         `${actionLabel} failed for "${titleLabel}" on "${inst.name}": ${message}`,

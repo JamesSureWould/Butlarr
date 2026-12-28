@@ -443,6 +443,16 @@ export interface InstanceActivityResponse {
 }
 
 export type RadarrMinimumAvailability = 'announced' | 'inCinemas' | 'released';
+export type SonarrMonitorOption =
+  | 'all'
+  | 'future'
+  | 'missing'
+  | 'existing'
+  | 'firstSeason'
+  | 'lastSeason'
+  | 'pilot'
+  | 'none';
+export type SonarrSeriesType = 'standard' | 'daily' | 'anime';
 
 export interface RootFolderOption {
   id: number;
@@ -462,11 +472,15 @@ export interface InstanceAddDefaults {
   minimum_availability: RadarrMinimumAvailability;
   monitored: boolean;
   search_on_add: boolean;
+  sonarr_monitor: SonarrMonitorOption;
+  sonarr_series_type: SonarrSeriesType;
+  sonarr_season_folder: boolean;
   updated_at?: string;
 }
 
 export interface InstanceAddOptionsResponse {
   instance_id: number;
+  app_type?: AppType;
   root_folders: RootFolderOption[];
   quality_profiles: QualityProfileOption[];
   defaults: InstanceAddDefaults;
@@ -519,6 +533,58 @@ export interface AddedMovieResult {
   year: number | null;
   monitored: boolean;
   has_file: boolean;
+  search_triggered: boolean;
+}
+
+export interface SeriesLookupItem {
+  tvdb_id: number;
+  imdb_id: string | null;
+  title: string;
+  year: number | null;
+  overview: string | null;
+  runtime_minutes: number | null;
+  network: string | null;
+  genres: string[];
+  status: string | null;
+  series_type: SonarrSeriesType;
+  season_count: number;
+  rating: number | null;
+  poster_url: string | null;
+  in_library: boolean;
+  library_series_id: number | null;
+  monitored: boolean;
+  quality_profile_id: number | null;
+  path: string | null;
+  episode_file_count: number;
+  episode_count: number;
+  total_episode_count: number;
+  size_on_disk_bytes: number | null;
+}
+
+export interface SeriesLookupResponse {
+  instance_id: number;
+  query: string;
+  results: SeriesLookupItem[];
+}
+
+export interface AddSeriesPayload {
+  tvdb_id: number;
+  root_folder_path: string;
+  quality_profile_id: number;
+  monitor: SonarrMonitorOption;
+  series_type: SonarrSeriesType;
+  season_folder: boolean;
+  monitored: boolean;
+  search_on_add: boolean;
+}
+
+export interface AddedSeriesResult {
+  library_series_id: number;
+  tvdb_id: number;
+  title: string;
+  year: number | null;
+  monitored: boolean;
+  season_count: number;
   search_triggered: boolean;
 }
 

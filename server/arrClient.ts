@@ -4,7 +4,9 @@ import type {
   ActivityQueueItem,
   ActivityTaskItem,
   AddedMovieResult,
+  AddedSeriesResult,
   AddMovieRequestInput,
+  AddSeriesRequestInput,
   ApiVersion,
   AppType,
   CommandResult,
@@ -17,7 +19,9 @@ import type {
   RootFolderOption,
   SearchTarget,
   SelectionStrategy,
+  SeriesLookupItem,
   SonarrSearchMode,
+  SonarrSeriesType,
   SystemInfo,
   WhisparrMode,
 } from './types.ts';
@@ -1879,6 +1883,444 @@ export class SonarrClient extends BaseArrClient {
       );
     }
     return this.postCommand({ name: 'EpisodeSearch', episodeIds: [item.rawId] });
+  }
+
+  async triggerSeriesSearchById(seriesId: number): Promise<CommandResult> {
+    if (!Number.isSafeInteger(seriesId) || seriesId <= 0) {
+      throw new ArrApiError('Invalid Sonarr series ID for SeriesSearch', 400, '/command');
+    }
+    return this.postCommand({ name: 'SeriesSearch', seriesId });
+  }
+
+  async getRootFolders(): Promise<RootFolderOption[]> {
+    const data = await this.requestJson('GET', '/rootfolder');
+    if (!Array.isArray(data)) {
+      throw new ArrApiError(
+        `Expected root folder list from ${this.appType} /rootfolder`,
+        null,
+        '/rootfolder',
+      );
+    }
+    const folders: RootFolderOption[] = [];
+    for (const raw of data) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const obj = raw as Record<string, unknown>;
+      const id = typeof obj.id === 'number' ? obj.id : folders.length + 1;
+      const folderPath = typeof obj.path === 'string' ? obj.path.trim() : '';
+      if (!folderPath) continue;
+      folders.push({
+        id,
+        path: folderPath,
+        free_space_bytes:
+          typeof obj.freeSpace === 'number' && Number.isFinite(obj.freeSpace)
+            ? obj.freeSpace
+            : null,
+        accessible: obj.accessible !== false,
+      });
+    }
+    return folders;
+  }
+
+  async getQualityProfileOptions(): Promise<QualityProfileOption[]> {
+    const data = await this.requestJson('GET', '/qualityprofile');
+    if (!Array.isArray(data)) {
+      throw new ArrApiError(
+        `Expected profile list from ${this.appType} /qualityprofile`,
+        null,
+        '/qualityprofile',
+      );
+    }
+    const profiles: QualityProfileOption[] = [];
+    for (const raw of data) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const obj = raw as Record<string, unknown>;
+      if (typeof obj.id !== 'number') continue;
+      const name =
+        typeof obj.name === 'string' && obj.name.trim()
+          ? obj.name.trim()
+          : `Profile #${obj.id}`;
+      profiles.push({ id: obj.id, name });
+    }
+    return profiles;
+  }
+
+  private sanitizeHttpUrl(raw: unknown): string | null {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return null;
+      }
+      return parsed.toString();
+    } catch {
+      return null;
+    }
+  }
+
+  private extractPosterUrl(series: Record<string, unknown>): string | null {
+    const direct = this.sanitizeHttpUrl(series.remotePoster);
+    if (direct) return direct;
+    if (Array.isArray(series.images)) {
+      for (const rawImg of series.images) {
+        if (!rawImg || typeof rawImg !== 'object' || Array.isArray(rawImg)) continue;
+        const img = rawImg as Record<string, unknown>;
+        const coverType =
+          typeof img.coverType === 'string' ? img.coverType.toLowerCase() : '';
+        if (coverType === 'poster') {
+          const remote =
+            this.sanitizeHttpUrl(img.remoteUrl) ?? this.sanitizeHttpUrl(img.url);
+          if (remote) return remote;
+        }
+      }
+    }
+    return null;
+  }
+
+  private extractRating(series: Record<string, unknown>): number | null {
+    const ratings = series.ratings;
+    if (!ratings || typeof ratings !== 'object' || Array.isArray(ratings)) return null;
+    const val = (ratings as Record<string, unknown>).value;
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+      return Math.round(val * 10) / 10;
+    }
+    return null;
+  }
+
+  private extractSeasonCount(series: Record<string, unknown>): number {
+    const stats =
+      series.statistics && typeof series.statistics === 'object' && !Array.isArray(series.statistics)
+        ? (series.statistics as Record<string, unknown>)
+        : null;
+    if (
+      stats &&
+      typeof stats.seasonCount === 'number' &&
+      Number.isFinite(stats.seasonCount) &&
+      stats.seasonCount >= 0
+    ) {
+      return Math.round(stats.seasonCount);
+    }
+    if (typeof series.seasonCount === 'number' && Number.isFinite(series.seasonCount)) {
+      return Math.max(0, Math.round(series.seasonCount));
+    }
+    if (Array.isArray(series.seasons)) {
+      let count = 0;
+      for (const rawSeason of series.seasons) {
+        if (!rawSeason || typeof rawSeason !== 'object' || Array.isArray(rawSeason)) continue;
+        const sNum = (rawSeason as Record<string, unknown>).seasonNumber;
+        if (typeof sNum === 'number' && sNum > 0) count += 1;
+      }
+      return count;
+    }
+    return 0;
+  }
+
+  private extractSeriesStats(series: Record<string, unknown>): {
+    episodeFileCount: number;
+    episodeCount: number;
+    totalEpisodeCount: number;
+    sizeOnDiskBytes: number | null;
+    seasonCount: number;
+  } {
+    const stats =
+      series.statistics && typeof series.statistics === 'object' && !Array.isArray(series.statistics)
+        ? (series.statistics as Record<string, unknown>)
+        : null;
+
+    const toCount = (val: unknown): number =>
+      typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.round(val) : 0;
+
+    const episodeFileCount = toCount(stats?.episodeFileCount ?? series.episodeFileCount);
+    const episodeCount = toCount(stats?.episodeCount ?? series.episodeCount);
+    const totalEpisodeCount = toCount(stats?.totalEpisodeCount ?? series.totalEpisodeCount);
+    const rawSize = stats?.sizeOnDisk ?? series.sizeOnDisk;
+    const sizeOnDiskBytes =
+      typeof rawSize === 'number' && Number.isFinite(rawSize) && rawSize > 0 ? rawSize : null;
+
+    return {
+      episodeFileCount,
+      episodeCount,
+      totalEpisodeCount,
+      sizeOnDiskBytes,
+      seasonCount: this.extractSeasonCount(series),
+    };
+  }
+
+  private normalizeSeriesType(raw: unknown): SonarrSeriesType {
+    if (typeof raw === 'string') {
+      const lower = raw.trim().toLowerCase();
+      if (lower === 'daily') return 'daily';
+      if (lower === 'anime') return 'anime';
+    }
+    return 'standard';
+  }
+
+  private async getSeriesById(seriesId: number): Promise<Record<string, unknown> | null> {
+    const data = await this.requestJson('GET', `/series/${seriesId}`);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return null;
+    }
+    return data as Record<string, unknown>;
+  }
+
+  async lookupSeries(term: string): Promise<SeriesLookupItem[]> {
+    const trimmed = term.trim();
+    if (!trimmed) return [];
+
+    const data = await this.requestJson('GET', '/series/lookup', {
+      params: { term: trimmed },
+    });
+    if (!Array.isArray(data)) {
+      throw new ArrApiError(
+        `Expected series lookup array from ${this.appType} /series/lookup`,
+        null,
+        '/series/lookup',
+      );
+    }
+
+    const results: SeriesLookupItem[] = [];
+    const seenTvdb = new Set<number>();
+
+    for (const raw of data) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const series = raw as Record<string, unknown>;
+      const tvdbId = series.tvdbId;
+      if (typeof tvdbId !== 'number' || !Number.isSafeInteger(tvdbId) || tvdbId <= 0) {
+        continue;
+      }
+      if (seenTvdb.has(tvdbId)) continue;
+      seenTvdb.add(tvdbId);
+
+      const title =
+        typeof series.title === 'string' && series.title.trim()
+          ? series.title.trim()
+          : `TVDB #${tvdbId}`;
+      const year =
+        typeof series.year === 'number' && series.year >= 1900 && series.year <= 2200
+          ? series.year
+          : null;
+      const overview =
+        typeof series.overview === 'string' && series.overview.trim()
+          ? series.overview.trim()
+          : null;
+      const runtime =
+        typeof series.runtime === 'number' && Number.isFinite(series.runtime) && series.runtime > 0
+          ? Math.round(series.runtime)
+          : null;
+      const network =
+        typeof series.network === 'string' && series.network.trim()
+          ? series.network.trim()
+          : null;
+      const genres = Array.isArray(series.genres)
+        ? series.genres
+            .filter((g): g is string => typeof g === 'string' && g.trim().length > 0)
+            .map((g) => g.trim())
+            .slice(0, 4)
+        : [];
+      const status =
+        typeof series.status === 'string' && series.status.trim() ? series.status.trim() : null;
+      const imdbId =
+        typeof series.imdbId === 'string' && series.imdbId.trim() ? series.imdbId.trim() : null;
+
+      const libraryId =
+        typeof series.id === 'number' && Number.isSafeInteger(series.id) && series.id > 0
+          ? series.id
+          : null;
+      const inLibrary = libraryId !== null;
+      const qualityProfileId =
+        typeof series.qualityProfileId === 'number' && series.qualityProfileId > 0
+          ? series.qualityProfileId
+          : null;
+      const seriesPath =
+        typeof series.path === 'string' && series.path.trim() ? series.path.trim() : null;
+      const stats = this.extractSeriesStats(series);
+
+      results.push({
+        tvdb_id: tvdbId,
+        imdb_id: imdbId,
+        title,
+        year,
+        overview,
+        runtime_minutes: runtime,
+        network,
+        genres,
+        status,
+        series_type: this.normalizeSeriesType(series.seriesType),
+        season_count: stats.seasonCount,
+        rating: this.extractRating(series),
+        poster_url: this.extractPosterUrl(series),
+        in_library: inLibrary,
+        library_series_id: libraryId,
+        monitored: inLibrary && series.monitored === true,
+        quality_profile_id: qualityProfileId,
+        path: seriesPath,
+        episode_file_count: inLibrary ? stats.episodeFileCount : 0,
+        episode_count: inLibrary ? stats.episodeCount : 0,
+        total_episode_count: inLibrary ? stats.totalEpisodeCount : 0,
+        size_on_disk_bytes: inLibrary ? stats.sizeOnDiskBytes : null,
+      });
+
+      if (results.length >= 30) break;
+    }
+
+    // Hydrate matched library series via GET /series/{id} in small parallel batches
+    // so episode counts, file counts, and disk size are authoritative.
+    const matchedIds = Array.from(
+      new Set(
+        results
+          .map((item) => item.library_series_id)
+          .filter((id): id is number => id !== null && id > 0),
+      ),
+    );
+
+    if (matchedIds.length > 0) {
+      const hydratedById = new Map<number, Record<string, unknown>>();
+      const batchSize = 6;
+      for (let idx = 0; idx < matchedIds.length; idx += batchSize) {
+        const chunk = matchedIds.slice(idx, idx + batchSize);
+        const settled = await Promise.allSettled(
+          chunk.map(async (seriesId) => ({
+            seriesId,
+            record: await this.getSeriesById(seriesId),
+          })),
+        );
+        for (const outcome of settled) {
+          if (outcome.status === 'fulfilled' && outcome.value.record) {
+            hydratedById.set(outcome.value.seriesId, outcome.value.record);
+          }
+        }
+      }
+
+      for (const item of results) {
+        if (item.library_series_id === null) continue;
+        const fullSeries = hydratedById.get(item.library_series_id);
+        if (!fullSeries) continue;
+
+        const stats = this.extractSeriesStats(fullSeries);
+        item.episode_file_count = stats.episodeFileCount;
+        item.episode_count = stats.episodeCount;
+        item.total_episode_count = stats.totalEpisodeCount;
+        item.size_on_disk_bytes = stats.sizeOnDiskBytes;
+        if (stats.seasonCount > 0) {
+          item.season_count = stats.seasonCount;
+        }
+        if (typeof fullSeries.monitored === 'boolean') {
+          item.monitored = fullSeries.monitored;
+        }
+        if (typeof fullSeries.qualityProfileId === 'number' && fullSeries.qualityProfileId > 0) {
+          item.quality_profile_id = fullSeries.qualityProfileId;
+        }
+        if (typeof fullSeries.path === 'string' && fullSeries.path.trim()) {
+          item.path = fullSeries.path.trim();
+        }
+        item.series_type = this.normalizeSeriesType(fullSeries.seriesType);
+      }
+    }
+
+    return results;
+  }
+
+  async addSeries(input: AddSeriesRequestInput): Promise<AddedSeriesResult> {
+    if (!Number.isSafeInteger(input.tvdb_id) || input.tvdb_id <= 0) {
+      throw new ArrApiError('A valid numeric TVDB ID is required.', 400, '/series');
+    }
+
+    // Look up canonical series metadata from Sonarr by TVDB ID
+    const lookupRaw = await this.requestJson('GET', '/series/lookup', {
+      params: { term: `tvdb:${input.tvdb_id}` },
+    });
+    const lookupList = Array.isArray(lookupRaw)
+      ? lookupRaw.filter(
+          (entry): entry is Record<string, unknown> =>
+            Boolean(entry) && typeof entry === 'object' && !Array.isArray(entry),
+        )
+      : [];
+
+    const lookedUp =
+      lookupList.find((entry) => entry.tvdbId === input.tvdb_id) ?? lookupList[0] ?? null;
+
+    if (!lookedUp) {
+      throw new ArrApiError(
+        `Could not find series TVDB #${input.tvdb_id} via Sonarr lookup.`,
+        404,
+        '/series/lookup',
+      );
+    }
+
+    if (typeof lookedUp.id === 'number' && lookedUp.id > 0) {
+      throw new ArrApiError(
+        `"${String(lookedUp.title ?? `TVDB #${input.tvdb_id}`)}" is already in your Sonarr library.`,
+        409,
+        '/series',
+      );
+    }
+
+    const title =
+      typeof lookedUp.title === 'string' && lookedUp.title.trim()
+        ? lookedUp.title.trim()
+        : `TVDB #${input.tvdb_id}`;
+
+    const effectiveMonitored = input.monitored && input.monitor !== 'none';
+
+    const payload: Record<string, unknown> = {
+      title,
+      tvdbId: input.tvdb_id,
+      qualityProfileId: input.quality_profile_id,
+      rootFolderPath: input.root_folder_path.trim(),
+      monitored: effectiveMonitored,
+      seasonFolder: input.season_folder,
+      seriesType: input.series_type,
+      addOptions: {
+        monitor: effectiveMonitored ? input.monitor : 'none',
+        searchForMissingEpisodes: input.search_on_add,
+        searchForCutoffUnmetEpisodes: false,
+      },
+    };
+
+    if (typeof lookedUp.titleSlug === 'string' && lookedUp.titleSlug.trim()) {
+      payload.titleSlug = lookedUp.titleSlug.trim();
+    }
+    if (typeof lookedUp.year === 'number' && lookedUp.year > 0) {
+      payload.year = lookedUp.year;
+    }
+    if (Array.isArray(lookedUp.seasons)) {
+      payload.seasons = lookedUp.seasons;
+    }
+    if (Array.isArray(lookedUp.images)) {
+      payload.images = lookedUp.images;
+    }
+
+    const createdRaw = await this.requestJson('POST', '/series', { body: payload });
+    if (!createdRaw || typeof createdRaw !== 'object' || Array.isArray(createdRaw)) {
+      throw new ArrApiError(
+        `Unexpected response from ${this.appType} when adding "${title}"`,
+        null,
+        '/series',
+      );
+    }
+
+    const created = createdRaw as Record<string, unknown>;
+    const createdId = typeof created.id === 'number' ? created.id : 0;
+    const createdYear =
+      typeof created.year === 'number' && created.year >= 1900 && created.year <= 2200
+        ? created.year
+        : typeof lookedUp.year === 'number'
+          ? lookedUp.year
+          : null;
+
+    return {
+      library_series_id: createdId,
+      tvdb_id: input.tvdb_id,
+      title:
+        typeof created.title === 'string' && created.title.trim()
+          ? created.title.trim()
+          : title,
+      year: createdYear,
+      monitored: created.monitored === true,
+      season_count: this.extractSeasonCount(created) || this.extractSeasonCount(lookedUp),
+      search_triggered: input.search_on_add,
+    };
   }
 }
 

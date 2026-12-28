@@ -6,6 +6,8 @@ import {
   ALLOWED_SEARCH_TARGETS_BY_APP,
   DEFAULT_API_VERSION_BY_APP,
   DEFAULT_SEARCH_TARGET_BY_APP,
+  SONARR_MONITOR_OPTIONS,
+  SONARR_SERIES_TYPES,
   type ApiVersion,
   type AppSettings,
   type AppType,
@@ -28,7 +30,9 @@ import {
   type SearchHistoryEntry,
   type SearchTarget,
   type SelectionStrategy,
+  type SonarrMonitorOption,
   type SonarrSearchMode,
+  type SonarrSeriesType,
   type WhisparrMode,
 } from './types.ts';
 import { validateArrUrl } from './security.ts';
@@ -1625,6 +1629,38 @@ export class DatabaseStore {
       .prepare('SELECT * FROM instance_add_defaults WHERE instance_id = ?')
       .get(instanceId) as RawAddDefaultsRow | undefined;
     if (!row) return null;
+
+    let parsedExtra: Record<string, unknown> = {};
+    if (typeof row.extra_json === 'string' && row.extra_json.trim()) {
+      try {
+        const rawExtra = JSON.parse(row.extra_json);
+        if (rawExtra && typeof rawExtra === 'object' && !Array.isArray(rawExtra)) {
+          parsedExtra = rawExtra as Record<string, unknown>;
+        }
+      } catch {
+        parsedExtra = {};
+      }
+    }
+
+    const rawMonitor = parsedExtra.sonarr_monitor;
+    const sonarrMonitor: SonarrMonitorOption =
+      typeof rawMonitor === 'string' &&
+      (SONARR_MONITOR_OPTIONS as readonly string[]).includes(rawMonitor)
+        ? (rawMonitor as SonarrMonitorOption)
+        : 'all';
+
+    const rawSeriesType = parsedExtra.sonarr_series_type;
+    const sonarrSeriesType: SonarrSeriesType =
+      typeof rawSeriesType === 'string' &&
+      (SONARR_SERIES_TYPES as readonly string[]).includes(rawSeriesType)
+        ? (rawSeriesType as SonarrSeriesType)
+        : 'standard';
+
+    const sonarrSeasonFolder =
+      typeof parsedExtra.sonarr_season_folder === 'boolean'
+        ? parsedExtra.sonarr_season_folder
+        : true;
+
     return {
       instance_id: row.instance_id,
       root_folder_path: row.root_folder_path,
@@ -1637,6 +1673,9 @@ export class DatabaseStore {
           : 'released',
       monitored: Boolean(row.monitored),
       search_on_add: Boolean(row.search_on_add),
+      sonarr_monitor: sonarrMonitor,
+      sonarr_series_type: sonarrSeriesType,
+      sonarr_season_folder: sonarrSeasonFolder,
       updated_at: row.updated_at,
     };
   }
@@ -1659,31 +1698,64 @@ export class DatabaseStore {
       throw new Error('A valid quality profile ID is required.');
     }
 
+    const existing = this.getInstanceAddDefaults(instanceId);
+
     const availability: RadarrMinimumAvailability =
       input.minimum_availability === 'announced' ||
       input.minimum_availability === 'inCinemas' ||
       input.minimum_availability === 'released'
         ? input.minimum_availability
-        : 'released';
-    const monitored = input.monitored === false ? 0 : 1;
-    const searchOnAdd = input.search_on_add === false ? 0 : 1;
+        : (existing?.minimum_availability ?? 'released');
+    const monitored = (input.monitored ?? existing?.monitored ?? true) ? 1 : 0;
+    const searchOnAdd = (input.search_on_add ?? existing?.search_on_add ?? true) ? 1 : 0;
+
+    const sonarrMonitor: SonarrMonitorOption =
+      input.sonarr_monitor &&
+      (SONARR_MONITOR_OPTIONS as readonly string[]).includes(input.sonarr_monitor)
+        ? input.sonarr_monitor
+        : (existing?.sonarr_monitor ?? 'all');
+    const sonarrSeriesType: SonarrSeriesType =
+      input.sonarr_series_type &&
+      (SONARR_SERIES_TYPES as readonly string[]).includes(input.sonarr_series_type)
+        ? input.sonarr_series_type
+        : (existing?.sonarr_series_type ?? 'standard');
+    const sonarrSeasonFolder =
+      typeof input.sonarr_season_folder === 'boolean'
+        ? input.sonarr_season_folder
+        : (existing?.sonarr_season_folder ?? true);
+
+    const extraJson = JSON.stringify({
+      sonarr_monitor: sonarrMonitor,
+      sonarr_series_type: sonarrSeriesType,
+      sonarr_season_folder: sonarrSeasonFolder,
+    });
     const now = utcNowIso();
 
     this.db
       .prepare(
         `INSERT INTO instance_add_defaults (
           instance_id, root_folder_path, quality_profile_id,
-          minimum_availability, monitored, search_on_add, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+          minimum_availability, monitored, search_on_add, extra_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(instance_id) DO UPDATE SET
           root_folder_path = excluded.root_folder_path,
           quality_profile_id = excluded.quality_profile_id,
           minimum_availability = excluded.minimum_availability,
           monitored = excluded.monitored,
           search_on_add = excluded.search_on_add,
+          extra_json = excluded.extra_json,
           updated_at = excluded.updated_at`,
       )
-      .run(instanceId, cleanFolder, profileId, availability, monitored, searchOnAdd, now);
+      .run(
+        instanceId,
+        cleanFolder,
+        profileId,
+        availability,
+        monitored,
+        searchOnAdd,
+        extraJson,
+        now,
+      );
 
     const saved = this.getInstanceAddDefaults(instanceId);
     if (!saved) {
