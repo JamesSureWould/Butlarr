@@ -4,6 +4,7 @@ import Database from 'better-sqlite3';
 import {
   ALLOWED_API_VERSIONS_BY_APP,
   ALLOWED_SEARCH_TARGETS_BY_APP,
+  CHAPTARR_MONITOR_OPTIONS,
   DEFAULT_API_VERSION_BY_APP,
   DEFAULT_SEARCH_TARGET_BY_APP,
   SONARR_MONITOR_OPTIONS,
@@ -11,6 +12,7 @@ import {
   type ApiVersion,
   type AppSettings,
   type AppType,
+  type ChaptarrMonitorOption,
   type DashboardTimerStyle,
   type InstanceAddDefaults,
   type InstanceAddDefaultsInput,
@@ -1661,6 +1663,21 @@ export class DatabaseStore {
         ? parsedExtra.sonarr_season_folder
         : true;
 
+    const rawMetadataProfileId = parsedExtra.chaptarr_metadata_profile_id;
+    const chaptarrMetadataProfileId =
+      typeof rawMetadataProfileId === 'number' &&
+      Number.isSafeInteger(rawMetadataProfileId) &&
+      rawMetadataProfileId > 0
+        ? rawMetadataProfileId
+        : 0;
+
+    const rawChaptarrMonitor = parsedExtra.chaptarr_monitor;
+    const chaptarrMonitor: ChaptarrMonitorOption =
+      typeof rawChaptarrMonitor === 'string' &&
+      (CHAPTARR_MONITOR_OPTIONS as readonly string[]).includes(rawChaptarrMonitor)
+        ? (rawChaptarrMonitor as ChaptarrMonitorOption)
+        : 'specificBook';
+
     return {
       instance_id: row.instance_id,
       root_folder_path: row.root_folder_path,
@@ -1676,6 +1693,8 @@ export class DatabaseStore {
       sonarr_monitor: sonarrMonitor,
       sonarr_series_type: sonarrSeriesType,
       sonarr_season_folder: sonarrSeasonFolder,
+      chaptarr_metadata_profile_id: chaptarrMetadataProfileId,
+      chaptarr_monitor: chaptarrMonitor,
       updated_at: row.updated_at,
     };
   }
@@ -1724,10 +1743,25 @@ export class DatabaseStore {
         ? input.sonarr_season_folder
         : (existing?.sonarr_season_folder ?? true);
 
+    const chaptarrMetadataProfileId =
+      typeof input.chaptarr_metadata_profile_id === 'number' &&
+      Number.isSafeInteger(input.chaptarr_metadata_profile_id) &&
+      input.chaptarr_metadata_profile_id > 0
+        ? input.chaptarr_metadata_profile_id
+        : (existing?.chaptarr_metadata_profile_id ?? 0);
+
+    const chaptarrMonitor: ChaptarrMonitorOption =
+      input.chaptarr_monitor &&
+      (CHAPTARR_MONITOR_OPTIONS as readonly string[]).includes(input.chaptarr_monitor)
+        ? input.chaptarr_monitor
+        : (existing?.chaptarr_monitor ?? 'specificBook');
+
     const extraJson = JSON.stringify({
       sonarr_monitor: sonarrMonitor,
       sonarr_series_type: sonarrSeriesType,
       sonarr_season_folder: sonarrSeasonFolder,
+      chaptarr_metadata_profile_id: chaptarrMetadataProfileId,
+      chaptarr_monitor: chaptarrMonitor,
     });
     const now = utcNowIso();
 

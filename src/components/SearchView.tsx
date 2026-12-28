@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpCircle,
+  BookOpen,
   Check,
   Film,
   Loader2,
@@ -15,8 +16,11 @@ import {
 import { api } from '../api';
 import {
   APP_THEME_BY_TYPE,
+  type BookLookupItem,
+  type ChaptarrMonitorOption,
   type Instance,
   type InstanceAddDefaults,
+  type MetadataProfileOption,
   type MovieLookupItem,
   type QualityProfileOption,
   type RadarrMinimumAvailability,
@@ -32,7 +36,7 @@ interface SearchViewProps {
   onChanged: () => Promise<void>;
 }
 
-type MediaScope = 'movies' | 'tv';
+type MediaScope = 'movies' | 'tv' | 'books';
 
 interface CardNotice {
   tone: 'success' | 'error';
@@ -62,6 +66,15 @@ const SONARR_SERIES_TYPE_CHOICES: { value: SonarrSeriesType; label: string }[] =
   { value: 'anime', label: 'Anime' },
 ];
 
+const CHAPTARR_MONITOR_CHOICES: { value: ChaptarrMonitorOption; label: string }[] = [
+  { value: 'specificBook', label: 'This Book Only' },
+  { value: 'all', label: 'All Author Books' },
+  { value: 'future', label: 'Future Books' },
+  { value: 'missing', label: 'Missing Books' },
+  { value: 'existing', label: 'Existing Books' },
+  { value: 'none', label: 'None' },
+];
+
 function formatBytes(bytes: number | null): string {
   if (bytes === null || !Number.isFinite(bytes) || bytes < 0) return '';
   if (bytes === 0) return '0 B';
@@ -73,6 +86,16 @@ function formatBytes(bytes: number | null): string {
     idx += 1;
   }
   return `${val >= 100 ? Math.round(val) : val.toFixed(1)} ${units[idx]}`;
+}
+
+function formatRootFolderLabel(folder: RootFolderOption): string {
+  const free = formatBytes(folder.free_space_bytes);
+  if (folder.name && folder.name !== folder.path) {
+    return free
+      ? `${folder.name} — ${folder.path} (${free} free)`
+      : `${folder.name} — ${folder.path}`;
+  }
+  return free ? `${folder.path} (${free} free)` : folder.path;
 }
 
 function formatRuntime(minutes: number | null): string | null {
@@ -122,10 +145,16 @@ function defaultsEqual(
   if (scope === 'movies') {
     return a.minimum_availability === b.minimum_availability;
   }
+  if (scope === 'tv') {
+    return (
+      a.sonarr_monitor === b.sonarr_monitor &&
+      a.sonarr_series_type === b.sonarr_series_type &&
+      a.sonarr_season_folder === b.sonarr_season_folder
+    );
+  }
   return (
-    a.sonarr_monitor === b.sonarr_monitor &&
-    a.sonarr_series_type === b.sonarr_series_type &&
-    a.sonarr_season_folder === b.sonarr_season_folder
+    a.chaptarr_metadata_profile_id === b.chaptarr_metadata_profile_id &&
+    a.chaptarr_monitor === b.chaptarr_monitor
   );
 }
 
@@ -138,31 +167,48 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
     () => instances.filter((inst) => inst.app_type === 'sonarr'),
     [instances],
   );
-
-  const [scope, setScope] = useState<MediaScope>(() =>
-    radarrInstances.length > 0 || sonarrInstances.length === 0 ? 'movies' : 'tv',
+  const bookInstances = useMemo(
+    () => instances.filter((inst) => inst.app_type === 'chaptarr' || inst.app_type === 'readarr'),
+    [instances],
   );
 
-  const scopeInstances = scope === 'movies' ? radarrInstances : sonarrInstances;
+  const [scope, setScope] = useState<MediaScope>(() => {
+    if (radarrInstances.length > 0) return 'movies';
+    if (sonarrInstances.length > 0) return 'tv';
+    if (bookInstances.length > 0) return 'books';
+    return 'movies';
+  });
+
+  const scopeInstances =
+    scope === 'movies'
+      ? radarrInstances
+      : scope === 'tv'
+        ? sonarrInstances
+        : bookInstances;
 
   const [selectedInstanceId, setSelectedInstanceId] = useState<number | null>(() => {
     if (radarrInstances.length > 0) return radarrInstances[0].id;
     if (sonarrInstances.length > 0) return sonarrInstances[0].id;
+    if (bookInstances.length > 0) return bookInstances[0].id;
     return null;
   });
 
-  // Auto-switch scope on initial load if user only has Sonarr instances
+  // Auto-select first available media scope once dashboard instances arrive
   const initializedScopeRef = useRef(false);
   useEffect(() => {
     if (initializedScopeRef.current) return;
-    if (radarrInstances.length === 0 && sonarrInstances.length > 0) {
+    if (radarrInstances.length > 0) {
+      initializedScopeRef.current = true;
+    } else if (sonarrInstances.length > 0) {
       initializedScopeRef.current = true;
       setScope('tv');
       setSelectedInstanceId(sonarrInstances[0].id);
-    } else if (radarrInstances.length > 0) {
+    } else if (bookInstances.length > 0) {
       initializedScopeRef.current = true;
+      setScope('books');
+      setSelectedInstanceId(bookInstances[0].id);
     }
-  }, [radarrInstances, sonarrInstances]);
+  }, [radarrInstances, sonarrInstances, bookInstances]);
 
   // Keep selected instance valid for the active media scope
   useEffect(() => {
@@ -186,6 +232,7 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
   // Add options & defaults bar state
   const [rootFolders, setRootFolders] = useState<RootFolderOption[]>([]);
   const [qualityProfiles, setQualityProfiles] = useState<QualityProfileOption[]>([]);
+  const [metadataProfiles, setMetadataProfiles] = useState<MetadataProfileOption[]>([]);
   const [savedDefaults, setSavedDefaults] = useState<InstanceAddDefaults | null>(null);
   const [draftDefaults, setDraftDefaults] = useState<InstanceAddDefaults | null>(null);
   const [hasSavedDefaults, setHasSavedDefaults] = useState(false);
@@ -199,16 +246,17 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
   const [lastSubmittedQuery, setLastSubmittedQuery] = useState('');
   const [movieResults, setMovieResults] = useState<MovieLookupItem[]>([]);
   const [seriesResults, setSeriesResults] = useState<SeriesLookupItem[]>([]);
+  const [bookResults, setBookResults] = useState<BookLookupItem[]>([]);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
-  const [brokenPosters, setBrokenPosters] = useState<Record<number, true>>({});
+  const [brokenPosters, setBrokenPosters] = useState<Record<string, true>>({});
 
-  // Per-card actions & inline override state (keyed by tmdb_id for movies or tvdb_id for series)
-  const [overrideItemId, setOverrideItemId] = useState<number | null>(null);
+  // Per-card actions & inline override state (keyed by string ID)
+  const [overrideItemKey, setOverrideItemKey] = useState<string | null>(null);
   const [overrideForm, setOverrideForm] = useState<InstanceAddDefaults | null>(null);
-  const [busyAdds, setBusyAdds] = useState<Record<number, true>>({});
-  const [busySearches, setBusySearches] = useState<Record<number, true>>({});
-  const [cardNotices, setCardNotices] = useState<Record<number, CardNotice>>({});
+  const [busyAdds, setBusyAdds] = useState<Record<string, true>>({});
+  const [busySearches, setBusySearches] = useState<Record<string, true>>({});
+  const [cardNotices, setCardNotices] = useState<Record<string, CardNotice>>({});
 
   // Generation refs to prevent stale async responses after scope/instance switches
   const optionsGenRef = useRef(0);
@@ -228,6 +276,7 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
       if (gen !== optionsGenRef.current) return;
       setRootFolders(data.root_folders);
       setQualityProfiles(data.quality_profiles);
+      setMetadataProfiles(data.metadata_profiles ?? []);
       setSavedDefaults(data.defaults);
       setDraftDefaults(data.defaults);
       setHasSavedDefaults(data.has_saved_defaults);
@@ -235,6 +284,7 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
       if (gen !== optionsGenRef.current) return;
       setRootFolders([]);
       setQualityProfiles([]);
+      setMetadataProfiles([]);
       setSavedDefaults(null);
       setDraftDefaults(null);
       setHasSavedDefaults(false);
@@ -255,7 +305,7 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
     setSearching(true);
     setSearchError(null);
     setLastSubmittedQuery(trimmed);
-    setOverrideItemId(null);
+    setOverrideItemKey(null);
     setOverrideForm(null);
     setCardNotices({});
     try {
@@ -264,23 +314,34 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
         if (gen !== searchGenRef.current) return;
         setMovieResults(data.results);
         setSeriesResults([]);
-      } else {
+        setBookResults([]);
+      } else if (targetScope === 'tv') {
         const data = await api.lookupSeries(instanceId, trimmed);
         if (gen !== searchGenRef.current) return;
         setSeriesResults(data.results);
         setMovieResults([]);
+        setBookResults([]);
+      } else {
+        const data = await api.lookupBooks(instanceId, trimmed);
+        if (gen !== searchGenRef.current) return;
+        setBookResults(data.results);
+        setMovieResults([]);
+        setSeriesResults([]);
       }
       setBrokenPosters({});
     } catch (err) {
       if (gen !== searchGenRef.current) return;
       setMovieResults([]);
       setSeriesResults([]);
+      setBookResults([]);
       setSearchError(
         err instanceof Error
           ? err.message
           : targetScope === 'movies'
             ? 'Movie lookup failed'
-            : 'TV series lookup failed',
+            : targetScope === 'tv'
+              ? 'TV series lookup failed'
+              : 'Book lookup failed',
       );
     } finally {
       if (gen === searchGenRef.current) {
@@ -294,13 +355,14 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
     if (selectedInstanceId === null) {
       setRootFolders([]);
       setQualityProfiles([]);
+      setMetadataProfiles([]);
       setSavedDefaults(null);
       setDraftDefaults(null);
       setHasSavedDefaults(false);
       setOptionsError(null);
       return;
     }
-    setOverrideItemId(null);
+    setOverrideItemKey(null);
     setOverrideForm(null);
     setCardNotices({});
     void loadInstanceOptions(selectedInstanceId);
@@ -311,7 +373,6 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
 
   const handleSwitchScope = (nextScope: MediaScope) => {
     if (nextScope === scope) return;
-    // Invalidate any in-flight requests from the previous scope
     searchGenRef.current += 1;
     optionsGenRef.current += 1;
     setSearching(false);
@@ -320,13 +381,19 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
     lastQueryRef.current = '';
     setMovieResults([]);
     setSeriesResults([]);
+    setBookResults([]);
     setSearchError(null);
-    setOverrideItemId(null);
+    setOverrideItemKey(null);
     setOverrideForm(null);
     setCardNotices({});
     setBrokenPosters({});
     setDefaultsSavedNotice(null);
-    const nextInstances = nextScope === 'movies' ? radarrInstances : sonarrInstances;
+    const nextInstances =
+      nextScope === 'movies'
+        ? radarrInstances
+        : nextScope === 'tv'
+          ? sonarrInstances
+          : bookInstances;
     setSelectedInstanceId(nextInstances[0]?.id ?? null);
   };
 
@@ -343,8 +410,9 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
     setLastSubmittedQuery('');
     setMovieResults([]);
     setSeriesResults([]);
+    setBookResults([]);
     setSearchError(null);
-    setOverrideItemId(null);
+    setOverrideItemKey(null);
     setOverrideForm(null);
     setCardNotices({});
   };
@@ -391,26 +459,30 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
       sonarr_monitor: 'all',
       sonarr_series_type: 'standard',
       sonarr_season_folder: true,
+      chaptarr_metadata_profile_id: metadataProfiles[0]?.id ?? 1,
+      chaptarr_monitor: 'specificBook',
     };
 
   const handleOpenMovieOverride = (movie: MovieLookupItem) => {
-    if (overrideItemId === movie.tmdb_id) {
-      setOverrideItemId(null);
+    const key = String(movie.tmdb_id);
+    if (overrideItemKey === key) {
+      setOverrideItemKey(null);
       setOverrideForm(null);
       return;
     }
-    setOverrideItemId(movie.tmdb_id);
+    setOverrideItemKey(key);
     setOverrideForm({ ...buildBaseDefaults() });
   };
 
   const handleOpenSeriesOverride = (series: SeriesLookupItem) => {
-    if (overrideItemId === series.tvdb_id) {
-      setOverrideItemId(null);
+    const key = String(series.tvdb_id);
+    if (overrideItemKey === key) {
+      setOverrideItemKey(null);
       setOverrideForm(null);
       return;
     }
     const base = buildBaseDefaults();
-    setOverrideItemId(series.tvdb_id);
+    setOverrideItemKey(key);
     setOverrideForm({
       ...base,
       sonarr_series_type:
@@ -418,12 +490,24 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
     });
   };
 
+  const handleOpenBookOverride = (book: BookLookupItem) => {
+    const key = book.foreign_book_id;
+    if (overrideItemKey === key) {
+      setOverrideItemKey(null);
+      setOverrideForm(null);
+      return;
+    }
+    setOverrideItemKey(key);
+    setOverrideForm({ ...buildBaseDefaults() });
+  };
+
   const submitAddMovie = async (movie: MovieLookupItem, config: InstanceAddDefaults) => {
     if (selectedInstanceId === null) return;
+    const key = String(movie.tmdb_id);
     if (!config.root_folder_path.trim() || config.quality_profile_id <= 0) {
       setCardNotices((prev) => ({
         ...prev,
-        [movie.tmdb_id]: {
+        [key]: {
           tone: 'error',
           text: 'Select a root folder and quality profile before adding.',
         },
@@ -431,10 +515,10 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
       return;
     }
 
-    setBusyAdds((prev) => ({ ...prev, [movie.tmdb_id]: true }));
+    setBusyAdds((prev) => ({ ...prev, [key]: true }));
     setCardNotices((prev) => {
       const next = { ...prev };
-      delete next[movie.tmdb_id];
+      delete next[key];
       return next;
     });
 
@@ -462,13 +546,13 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
             : item,
         ),
       );
-      if (overrideItemId === movie.tmdb_id) {
-        setOverrideItemId(null);
+      if (overrideItemKey === key) {
+        setOverrideItemKey(null);
         setOverrideForm(null);
       }
       setCardNotices((prev) => ({
         ...prev,
-        [movie.tmdb_id]: {
+        [key]: {
           tone: 'success',
           text: added.search_triggered
             ? 'Added to Radarr · Search queued'
@@ -479,7 +563,7 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
     } catch (err) {
       setCardNotices((prev) => ({
         ...prev,
-        [movie.tmdb_id]: {
+        [key]: {
           tone: 'error',
           text: err instanceof Error ? err.message : 'Failed to add movie',
         },
@@ -487,7 +571,7 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
     } finally {
       setBusyAdds((prev) => {
         const next = { ...prev };
-        delete next[movie.tmdb_id];
+        delete next[key];
         return next;
       });
     }
@@ -495,10 +579,11 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
 
   const submitAddSeries = async (series: SeriesLookupItem, config: InstanceAddDefaults) => {
     if (selectedInstanceId === null) return;
+    const key = String(series.tvdb_id);
     if (!config.root_folder_path.trim() || config.quality_profile_id <= 0) {
       setCardNotices((prev) => ({
         ...prev,
-        [series.tvdb_id]: {
+        [key]: {
           tone: 'error',
           text: 'Select a root folder and quality profile before adding.',
         },
@@ -506,10 +591,10 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
       return;
     }
 
-    setBusyAdds((prev) => ({ ...prev, [series.tvdb_id]: true }));
+    setBusyAdds((prev) => ({ ...prev, [key]: true }));
     setCardNotices((prev) => {
       const next = { ...prev };
-      delete next[series.tvdb_id];
+      delete next[key];
       return next;
     });
 
@@ -539,13 +624,13 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
             : item,
         ),
       );
-      if (overrideItemId === series.tvdb_id) {
-        setOverrideItemId(null);
+      if (overrideItemKey === key) {
+        setOverrideItemKey(null);
         setOverrideForm(null);
       }
       setCardNotices((prev) => ({
         ...prev,
-        [series.tvdb_id]: {
+        [key]: {
           tone: 'success',
           text: added.search_triggered
             ? 'Added to Sonarr · Missing search queued'
@@ -556,7 +641,7 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
     } catch (err) {
       setCardNotices((prev) => ({
         ...prev,
-        [series.tvdb_id]: {
+        [key]: {
           tone: 'error',
           text: err instanceof Error ? err.message : 'Failed to add series',
         },
@@ -564,7 +649,92 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
     } finally {
       setBusyAdds((prev) => {
         const next = { ...prev };
-        delete next[series.tvdb_id];
+        delete next[key];
+        return next;
+      });
+    }
+  };
+
+  const submitAddBook = async (book: BookLookupItem, config: InstanceAddDefaults) => {
+    if (selectedInstanceId === null) return;
+    const key = book.foreign_book_id;
+    if (!config.root_folder_path.trim() || config.quality_profile_id <= 0) {
+      setCardNotices((prev) => ({
+        ...prev,
+        [key]: {
+          tone: 'error',
+          text: 'Select a root folder and quality profile before adding.',
+        },
+      }));
+      return;
+    }
+
+    setBusyAdds((prev) => ({ ...prev, [key]: true }));
+    setCardNotices((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+
+    const appLabel = selectedInstance?.app_type === 'readarr' ? 'Readarr' : 'Chaptarr';
+
+    try {
+      const lookupHint = book.author_name ? `${book.title} ${book.author_name}` : book.title;
+      const { book: added } = await api.addBook(selectedInstanceId, {
+        foreign_book_id: book.foreign_book_id,
+        lookup_hint: lookupHint,
+        root_folder_path: config.root_folder_path,
+        quality_profile_id: config.quality_profile_id,
+        metadata_profile_id:
+          config.chaptarr_metadata_profile_id > 0
+            ? config.chaptarr_metadata_profile_id
+            : (metadataProfiles[0]?.id ?? 1),
+        monitor: config.chaptarr_monitor,
+        monitored: config.monitored,
+        search_on_add: config.search_on_add,
+      });
+
+      setBookResults((prev) =>
+        prev.map((item) =>
+          item.foreign_book_id === book.foreign_book_id
+            ? {
+                ...item,
+                in_library: true,
+                library_book_id: added.library_book_id,
+                library_author_id: added.library_author_id,
+                monitored: added.monitored,
+                has_file: false,
+                book_file_count: 0,
+              }
+            : item,
+        ),
+      );
+      if (overrideItemKey === key) {
+        setOverrideItemKey(null);
+        setOverrideForm(null);
+      }
+      setCardNotices((prev) => ({
+        ...prev,
+        [key]: {
+          tone: 'success',
+          text: added.search_triggered
+            ? `Added to ${appLabel} · Search queued`
+            : `Added to ${appLabel}`,
+        },
+      }));
+      void onChanged();
+    } catch (err) {
+      setCardNotices((prev) => ({
+        ...prev,
+        [key]: {
+          tone: 'error',
+          text: err instanceof Error ? err.message : `Failed to add book to ${appLabel}`,
+        },
+      }));
+    } finally {
+      setBusyAdds((prev) => {
+        const next = { ...prev };
+        delete next[key];
         return next;
       });
     }
@@ -572,10 +742,11 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
 
   const handleLibraryMovieSearch = async (movie: MovieLookupItem) => {
     if (selectedInstanceId === null || !movie.library_movie_id) return;
-    setBusySearches((prev) => ({ ...prev, [movie.tmdb_id]: true }));
+    const key = String(movie.tmdb_id);
+    setBusySearches((prev) => ({ ...prev, [key]: true }));
     setCardNotices((prev) => {
       const next = { ...prev };
-      delete next[movie.tmdb_id];
+      delete next[key];
       return next;
     });
 
@@ -590,7 +761,7 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
       );
       setCardNotices((prev) => ({
         ...prev,
-        [movie.tmdb_id]: {
+        [key]: {
           tone: 'success',
           text: isUpgrade ? 'Upgrade search queued in Radarr' : 'Search queued in Radarr',
         },
@@ -599,7 +770,7 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
     } catch (err) {
       setCardNotices((prev) => ({
         ...prev,
-        [movie.tmdb_id]: {
+        [key]: {
           tone: 'error',
           text:
             err instanceof Error
@@ -612,7 +783,7 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
     } finally {
       setBusySearches((prev) => {
         const next = { ...prev };
-        delete next[movie.tmdb_id];
+        delete next[key];
         return next;
       });
     }
@@ -620,10 +791,11 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
 
   const handleLibrarySeriesSearch = async (series: SeriesLookupItem, isUpgrade: boolean) => {
     if (selectedInstanceId === null || !series.library_series_id) return;
-    setBusySearches((prev) => ({ ...prev, [series.tvdb_id]: true }));
+    const key = String(series.tvdb_id);
+    setBusySearches((prev) => ({ ...prev, [key]: true }));
     setCardNotices((prev) => {
       const next = { ...prev };
-      delete next[series.tvdb_id];
+      delete next[key];
       return next;
     });
 
@@ -637,7 +809,7 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
       );
       setCardNotices((prev) => ({
         ...prev,
-        [series.tvdb_id]: {
+        [key]: {
           tone: 'success',
           text: isUpgrade
             ? 'Upgrade search queued in Sonarr'
@@ -648,7 +820,7 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
     } catch (err) {
       setCardNotices((prev) => ({
         ...prev,
-        [series.tvdb_id]: {
+        [key]: {
           tone: 'error',
           text:
             err instanceof Error
@@ -661,18 +833,93 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
     } finally {
       setBusySearches((prev) => {
         const next = { ...prev };
-        delete next[series.tvdb_id];
+        delete next[key];
         return next;
       });
     }
   };
 
-  const activeTheme = scope === 'movies' ? APP_THEME_BY_TYPE.radarr : APP_THEME_BY_TYPE.sonarr;
-  const activeResultsCount = scope === 'movies' ? movieResults.length : seriesResults.length;
+  const handleLibraryBookSearch = async (book: BookLookupItem, isUpgrade: boolean) => {
+    if (selectedInstanceId === null || !book.library_book_id) return;
+    const key = book.foreign_book_id;
+    setBusySearches((prev) => ({ ...prev, [key]: true }));
+    setCardNotices((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+
+    const appLabel = selectedInstance?.app_type === 'readarr' ? 'Readarr' : 'Chaptarr';
+
+    try {
+      const label = book.author_name ? `${book.author_name} - ${book.title}` : book.title;
+      await api.triggerLibraryBookSearch(
+        selectedInstanceId,
+        book.library_book_id,
+        label,
+        isUpgrade ? 'cutoff' : 'missing',
+      );
+      setCardNotices((prev) => ({
+        ...prev,
+        [key]: {
+          tone: 'success',
+          text: isUpgrade
+            ? `Upgrade search queued in ${appLabel}`
+            : `Book search queued in ${appLabel}`,
+        },
+      }));
+      void onChanged();
+    } catch (err) {
+      setCardNotices((prev) => ({
+        ...prev,
+        [key]: {
+          tone: 'error',
+          text:
+            err instanceof Error
+              ? err.message
+              : isUpgrade
+                ? 'Unable to trigger upgrade search'
+                : 'Unable to trigger book search',
+        },
+      }));
+    } finally {
+      setBusySearches((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  };
+
+  const activeTheme =
+    scope === 'movies'
+      ? APP_THEME_BY_TYPE.radarr
+      : scope === 'tv'
+        ? APP_THEME_BY_TYPE.sonarr
+        : APP_THEME_BY_TYPE.chaptarr;
+
+  const activeAppBadge =
+    scope === 'movies'
+      ? 'RADARR'
+      : scope === 'tv'
+        ? 'SONARR'
+        : selectedInstance?.app_type === 'readarr'
+          ? 'READARR'
+          : 'CHAPTARR';
+
+  const activeResultsCount =
+    scope === 'movies'
+      ? movieResults.length
+      : scope === 'tv'
+        ? seriesResults.length
+        : bookResults.length;
+
   const activeInLibraryCount =
     scope === 'movies'
       ? movieResults.filter((m) => m.in_library).length
-      : seriesResults.filter((s) => s.in_library).length;
+      : scope === 'tv'
+        ? seriesResults.filter((s) => s.in_library).length
+        : bookResults.filter((b) => b.in_library).length;
 
   return (
     <div className="space-y-6">
@@ -714,18 +961,30 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                 <Tv className="w-3.5 h-3.5 shrink-0" />
                 <span>TV Shows</span>
               </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={scope === 'books'}
+                onClick={() => handleSwitchScope('books')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  scope === 'books'
+                    ? 'bg-[#172133] text-violet-400'
+                    : 'text-slate-400 hover:text-slate-100'
+                }`}
+              >
+                <BookOpen className="w-3.5 h-3.5 shrink-0" />
+                <span>Books</span>
+              </button>
             </div>
 
-            <span className="text-xs text-slate-500 hidden sm:inline">
-              Music &amp; Books coming later
+            <span className="text-xs text-slate-500 hidden md:inline">
+              Music coming later
             </span>
           </div>
 
           {selectedInstance && (
             <div className="flex items-center gap-2 text-xs text-slate-400">
-              <span className={`font-medium ${activeTheme.accentText}`}>
-                {scope === 'movies' ? 'RADARR' : 'SONARR'}
-              </span>
+              <span className={`font-medium ${activeTheme.accentText}`}>{activeAppBadge}</span>
               <span>·</span>
               <span className="font-mono text-slate-300 truncate max-w-[220px]">
                 {selectedInstance.name}
@@ -739,18 +998,24 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
           <div className="py-6 text-center max-w-lg mx-auto">
             {scope === 'movies' ? (
               <Film className="w-8 h-8 text-orange-400 mx-auto mb-3" />
-            ) : (
+            ) : scope === 'tv' ? (
               <Tv className="w-8 h-8 text-sky-400 mx-auto mb-3" />
+            ) : (
+              <BookOpen className="w-8 h-8 text-violet-400 mx-auto mb-3" />
             )}
             <h2 className="text-sm font-semibold text-slate-100 mb-1.5">
               {scope === 'movies'
                 ? 'No Radarr instance connected yet'
-                : 'No Sonarr instance connected yet'}
+                : scope === 'tv'
+                  ? 'No Sonarr instance connected yet'
+                  : 'No Chaptarr instance connected yet'}
             </h2>
             <p className="text-xs text-slate-400 mb-4 leading-relaxed">
               {scope === 'movies'
                 ? 'Movie search uses your Radarr instance directly to look up titles, check your library, and add new movies without any extra API keys.'
-                : 'TV show search uses your Sonarr instance directly to look up series, check downloaded episodes, and add new shows without any extra API keys.'}
+                : scope === 'tv'
+                  ? 'TV show search uses your Sonarr instance directly to look up series, check downloaded episodes, and add new shows without any extra API keys.'
+                  : 'Book and audiobook search connects directly to your Chaptarr instance to look up titles, check library files, and add books without any extra API keys.'}
             </p>
             <button
               type="button"
@@ -758,7 +1023,11 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-sky-500 text-slate-950 text-xs font-semibold hover:bg-sky-400 transition-colors whitespace-nowrap"
             >
               <Plus className="w-4 h-4" />
-              {scope === 'movies' ? 'Add Radarr Instance' : 'Add Sonarr Instance'}
+              {scope === 'movies'
+                ? 'Add Radarr Instance'
+                : scope === 'tv'
+                  ? 'Add Sonarr Instance'
+                  : 'Add Chaptarr Instance'}
             </button>
           </div>
         ) : (
@@ -767,7 +1036,11 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
             <form onSubmit={handleSubmitSearch} className="flex flex-col md:flex-row gap-3">
               <div className="md:w-56 shrink-0">
                 <label htmlFor="search-arr-instance" className="sr-only">
-                  {scope === 'movies' ? 'Radarr Instance' : 'Sonarr Instance'}
+                  {scope === 'movies'
+                    ? 'Radarr Instance'
+                    : scope === 'tv'
+                      ? 'Sonarr Instance'
+                      : 'Chaptarr Instance'}
                 </label>
                 <select
                   id="search-arr-instance"
@@ -776,7 +1049,9 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                   className={`w-full h-10 px-3 rounded-md bg-[#0b1019] border border-[#28354d] text-sm text-slate-100 focus:outline-none ${
                     scope === 'movies'
                       ? 'focus:border-orange-400/70'
-                      : 'focus:border-sky-400/70'
+                      : scope === 'tv'
+                        ? 'focus:border-sky-400/70'
+                        : 'focus:border-violet-400/70'
                   }`}
                 >
                   {scopeInstances.map((inst) => (
@@ -796,7 +1071,9 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                   placeholder={
                     scope === 'movies'
                       ? 'Search movies by title, tmdb:603, or imdb:tt0133093...'
-                      : 'Search TV shows by title, tvdb:81189, or imdb:tt0903747...'
+                      : scope === 'tv'
+                        ? 'Search TV shows by title, tvdb:81189, or imdb:tt0903747...'
+                        : 'Search ebooks & audiobooks by title, author, ISBN, or ASIN...'
                   }
                   className="w-full h-10 pl-9 pr-9 rounded-md bg-[#0b1019] border border-[#28354d] text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400/70"
                   autoComplete="off"
@@ -866,8 +1143,15 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                 <div className="flex items-center gap-2 text-xs text-slate-400 py-1">
                   <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" />
                   <span>
-                    Loading root folders and quality profiles from{' '}
-                    {scope === 'movies' ? 'Radarr' : 'Sonarr'}…
+                    Loading root folders and profiles from{' '}
+                    {scope === 'movies'
+                      ? 'Radarr'
+                      : scope === 'tv'
+                        ? 'Sonarr'
+                        : selectedInstance?.app_type === 'readarr'
+                          ? 'Readarr'
+                          : 'Chaptarr'}
+                    …
                   </span>
                 </div>
               ) : optionsError && !draftDefaults ? (
@@ -878,7 +1162,13 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
 
                   <div
                     className={`grid grid-cols-1 sm:grid-cols-2 gap-3 ${
-                      scope === 'movies' ? 'lg:grid-cols-3' : 'lg:grid-cols-4'
+                      scope === 'movies'
+                        ? 'lg:grid-cols-3'
+                        : scope === 'tv'
+                          ? 'lg:grid-cols-4'
+                          : metadataProfiles.length > 0
+                            ? 'lg:grid-cols-4'
+                            : 'lg:grid-cols-3'
                     }`}
                   >
                     <div className="space-y-1">
@@ -901,14 +1191,11 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                         {rootFolders.length === 0 && (
                           <option value="">No root folders found</option>
                         )}
-                        {rootFolders.map((folder) => {
-                          const free = formatBytes(folder.free_space_bytes);
-                          return (
-                            <option key={folder.id} value={folder.path}>
-                              {free ? `${folder.path} (${free} free)` : folder.path}
-                            </option>
-                          );
-                        })}
+                        {rootFolders.map((folder) => (
+                          <option key={folder.id} value={folder.path}>
+                            {formatRootFolderLabel(folder)}
+                          </option>
+                        ))}
                       </select>
                     </div>
 
@@ -940,7 +1227,7 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                       </select>
                     </div>
 
-                    {scope === 'movies' ? (
+                    {scope === 'movies' && (
                       <div className="space-y-1">
                         <label
                           htmlFor="quick-add-min-availability"
@@ -971,7 +1258,9 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                           ))}
                         </select>
                       </div>
-                    ) : (
+                    )}
+
+                    {scope === 'tv' && (
                       <>
                         <div className="space-y-1">
                           <label
@@ -1026,6 +1315,72 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                             className="w-full h-9 px-2.5 rounded-md bg-[#0b1019] border border-[#28354d] text-xs text-slate-100 focus:outline-none focus:border-sky-400/70"
                           >
                             {SONARR_SERIES_TYPE_CHOICES.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </>
+                    )}
+
+                    {scope === 'books' && (
+                      <>
+                        {metadataProfiles.length > 0 && (
+                          <div className="space-y-1">
+                            <label
+                              htmlFor="quick-add-metadata-profile"
+                              className="block text-[11px] font-medium text-slate-400"
+                            >
+                              Metadata Profile
+                            </label>
+                            <select
+                              id="quick-add-metadata-profile"
+                              value={draftDefaults.chaptarr_metadata_profile_id}
+                              onChange={(e) =>
+                                setDraftDefaults((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        chaptarr_metadata_profile_id: Number(e.target.value),
+                                      }
+                                    : prev,
+                                )
+                              }
+                              className="w-full h-9 px-2.5 rounded-md bg-[#0b1019] border border-[#28354d] text-xs text-slate-100 focus:outline-none focus:border-sky-400/70"
+                            >
+                              {metadataProfiles.map((profile) => (
+                                <option key={profile.id} value={profile.id}>
+                                  {profile.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+
+                        <div className="space-y-1">
+                          <label
+                            htmlFor="quick-add-chaptarr-monitor"
+                            className="block text-[11px] font-medium text-slate-400"
+                          >
+                            Monitor
+                          </label>
+                          <select
+                            id="quick-add-chaptarr-monitor"
+                            value={draftDefaults.chaptarr_monitor}
+                            onChange={(e) =>
+                              setDraftDefaults((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      chaptarr_monitor: e.target.value as ChaptarrMonitorOption,
+                                    }
+                                  : prev,
+                              )
+                            }
+                            className="w-full h-9 px-2.5 rounded-md bg-[#0b1019] border border-[#28354d] text-xs text-slate-100 focus:outline-none focus:border-sky-400/70"
+                          >
+                            {CHAPTARR_MONITOR_CHOICES.map((opt) => (
                               <option key={opt.value} value={opt.value}>
                                 {opt.label}
                               </option>
@@ -1177,7 +1532,9 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
               <h2 className="text-sm font-semibold text-slate-200 mb-1">
                 {scope === 'movies'
                   ? 'Search for movies to add to Radarr'
-                  : 'Search for TV shows to add to Sonarr'}
+                  : scope === 'tv'
+                    ? 'Search for TV shows to add to Sonarr'
+                    : 'Search for ebooks & audiobooks to add to Chaptarr'}
               </h2>
               <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
                 {scope === 'movies' ? (
@@ -1187,13 +1544,19 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                     <span className="font-mono text-slate-300">imdb:tt0133093</span>). Movies
                     already in your library show their quality and a quick search or upgrade action.
                   </>
-                ) : (
+                ) : scope === 'tv' ? (
                   <>
                     Enter a show title, a TVDB ID (
                     <span className="font-mono text-slate-300">tvdb:81189</span>), or an IMDb ID (
                     <span className="font-mono text-slate-300">imdb:tt0903747</span>). Shows
                     already in Sonarr display downloaded episode progress and a quick search or
                     upgrade button.
+                  </>
+                ) : (
+                  <>
+                    Enter a book title, author name, ISBN, or ASIN. Pick your Ebook or Audiobook
+                    root folder and quality profile above to quick-add in one click, or override per
+                    book with Options.
                   </>
                 )}
               </p>
@@ -1204,15 +1567,26 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
           {!searching && lastSubmittedQuery && !searchError && activeResultsCount === 0 && (
             <div className="rounded-lg bg-[#111722] border border-[#1f293b] p-8 text-center">
               <p className="text-sm font-medium text-slate-200 mb-1">
-                No {scope === 'movies' ? 'movies' : 'TV shows'} found matching &ldquo;
-                {lastSubmittedQuery}&rdquo;
+                No{' '}
+                {scope === 'movies'
+                  ? 'movies'
+                  : scope === 'tv'
+                    ? 'TV shows'
+                    : 'books or audiobooks'}{' '}
+                found matching &ldquo;{lastSubmittedQuery}&rdquo;
               </p>
               <p className="text-xs text-slate-400">
-                Try a shorter title, release year, or direct{' '}
-                <span className="font-mono text-slate-300">
-                  {scope === 'movies' ? 'tmdb:' : 'tvdb:'}
-                </span>{' '}
-                / <span className="font-mono text-slate-300">imdb:</span> identifier.
+                {scope === 'books' ? (
+                  'Try searching by book title, author name, or ISBN / ASIN.'
+                ) : (
+                  <>
+                    Try a shorter title, release year, or direct{' '}
+                    <span className="font-mono text-slate-300">
+                      {scope === 'movies' ? 'tmdb:' : 'tvdb:'}
+                    </span>{' '}
+                    / <span className="font-mono text-slate-300">imdb:</span> identifier.
+                  </>
+                )}
               </p>
             </div>
           )}
@@ -1221,12 +1595,13 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
           {!searching && scope === 'movies' && movieResults.length > 0 && (
             <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
               {movieResults.map((movie) => {
-                const posterBroken = Boolean(brokenPosters[movie.tmdb_id]);
+                const key = String(movie.tmdb_id);
+                const posterBroken = Boolean(brokenPosters[key]);
                 const showPoster = Boolean(movie.poster_url) && !posterBroken;
-                const isAdding = Boolean(busyAdds[movie.tmdb_id]);
-                const isTriggeringSearch = Boolean(busySearches[movie.tmdb_id]);
-                const notice = cardNotices[movie.tmdb_id];
-                const isOverrideOpen = overrideItemId === movie.tmdb_id && !movie.in_library;
+                const isAdding = Boolean(busyAdds[key]);
+                const isTriggeringSearch = Boolean(busySearches[key]);
+                const notice = cardNotices[key];
+                const isOverrideOpen = overrideItemKey === key && !movie.in_library;
 
                 const metaParts: string[] = [];
                 if (movie.year) metaParts.push(String(movie.year));
@@ -1259,9 +1634,7 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                             alt={movie.title}
                             referrerPolicy="no-referrer"
                             loading="lazy"
-                            onError={() =>
-                              setBrokenPosters((prev) => ({ ...prev, [movie.tmdb_id]: true }))
-                            }
+                            onError={() => setBrokenPosters((prev) => ({ ...prev, [key]: true }))}
                             className="w-full h-full object-cover"
                           />
                         ) : (
@@ -1572,7 +1945,7 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                             <button
                               type="button"
                               onClick={() => {
-                                setOverrideItemId(null);
+                                setOverrideItemKey(null);
                                 setOverrideForm(null);
                               }}
                               className="px-2.5 py-1.5 rounded-md text-xs text-slate-400 hover:text-slate-100 whitespace-nowrap"
@@ -1612,12 +1985,13 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
           {!searching && scope === 'tv' && seriesResults.length > 0 && (
             <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
               {seriesResults.map((series) => {
-                const posterBroken = Boolean(brokenPosters[series.tvdb_id]);
+                const key = String(series.tvdb_id);
+                const posterBroken = Boolean(brokenPosters[key]);
                 const showPoster = Boolean(series.poster_url) && !posterBroken;
-                const isAdding = Boolean(busyAdds[series.tvdb_id]);
-                const isTriggeringSearch = Boolean(busySearches[series.tvdb_id]);
-                const notice = cardNotices[series.tvdb_id];
-                const isOverrideOpen = overrideItemId === series.tvdb_id && !series.in_library;
+                const isAdding = Boolean(busyAdds[key]);
+                const isTriggeringSearch = Boolean(busySearches[key]);
+                const notice = cardNotices[key];
+                const isOverrideOpen = overrideItemKey === key && !series.in_library;
 
                 const metaParts: string[] = [];
                 if (series.year) metaParts.push(String(series.year));
@@ -1675,9 +2049,7 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                             alt={series.title}
                             referrerPolicy="no-referrer"
                             loading="lazy"
-                            onError={() =>
-                              setBrokenPosters((prev) => ({ ...prev, [series.tvdb_id]: true }))
-                            }
+                            onError={() => setBrokenPosters((prev) => ({ ...prev, [key]: true }))}
                             className="w-full h-full object-cover"
                           />
                         ) : (
@@ -2004,7 +2376,7 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                             <button
                               type="button"
                               onClick={() => {
-                                setOverrideItemId(null);
+                                setOverrideItemKey(null);
                                 setOverrideForm(null);
                               }}
                               className="px-2.5 py-1.5 rounded-md text-xs text-slate-400 hover:text-slate-100 whitespace-nowrap"
@@ -2028,6 +2400,404 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                               )}
                               <span>
                                 {overrideForm.search_on_add ? 'Add & Search' : 'Add Series'}
+                              </span>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Books & Audiobooks (Chaptarr / Readarr) Results Grid */}
+          {!searching && scope === 'books' && bookResults.length > 0 && (
+            <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+              {bookResults.map((book) => {
+                const key = book.foreign_book_id;
+                const posterBroken = Boolean(brokenPosters[key]);
+                const showPoster = Boolean(book.poster_url) && !posterBroken;
+                const isAdding = Boolean(busyAdds[key]);
+                const isTriggeringSearch = Boolean(busySearches[key]);
+                const notice = cardNotices[key];
+                const isOverrideOpen = overrideItemKey === key && !book.in_library;
+
+                const metaParts: string[] = [];
+                if (book.year) metaParts.push(String(book.year));
+                if (book.series_title) metaParts.push(book.series_title);
+                if (book.page_count) metaParts.push(`${book.page_count} pp`);
+                if (book.rating !== null) metaParts.push(`★ ${book.rating.toFixed(1)}`);
+                if (book.format_hint === 'audiobook') metaParts.push('Audiobook');
+                else if (book.format_hint === 'ebook') metaParts.push('eBook');
+                if (book.genres.length > 0) metaParts.push(book.genres.slice(0, 2).join(', '));
+
+                const fileCountLabel =
+                  book.book_file_count > 0
+                    ? `${book.book_file_count} ${book.book_file_count === 1 ? 'file' : 'files'}`
+                    : null;
+                const sizeLabel =
+                  book.size_on_disk_bytes !== null
+                    ? formatBytes(book.size_on_disk_bytes)
+                    : null;
+                const fileStatsLine = [fileCountLabel, sizeLabel].filter(Boolean).join(' · ');
+
+                return (
+                  <article
+                    key={book.foreign_book_id}
+                    className={`rounded-lg bg-[#111722] border p-4 flex flex-col gap-3 transition-colors ${
+                      book.in_library
+                        ? 'border-[#253247]'
+                        : 'border-[#1f293b] hover:border-[#2c3b55]'
+                    }`}
+                  >
+                    <div className="flex gap-4 min-w-0">
+                      {/* Cover */}
+                      <div className="w-[80px] h-[120px] shrink-0 rounded-md overflow-hidden bg-[#0b1019] border border-[#1f293b] flex items-center justify-center">
+                        {showPoster ? (
+                          <img
+                            src={book.poster_url as string}
+                            alt={book.title}
+                            referrerPolicy="no-referrer"
+                            loading="lazy"
+                            onError={() => setBrokenPosters((prev) => ({ ...prev, [key]: true }))}
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <div className="flex flex-col items-center justify-center text-slate-600 px-2 text-center gap-1">
+                            <BookOpen className="w-5 h-5" />
+                            {book.year && (
+                              <span className="text-[10px] font-mono tabular-nums text-slate-500">
+                                {book.year}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Metadata & Actions */}
+                      <div className="min-w-0 flex-1 flex flex-col justify-between gap-2">
+                        <div className="space-y-1 min-w-0">
+                          <h3 className="text-sm font-semibold text-slate-100 leading-snug truncate">
+                            {book.title}
+                          </h3>
+
+                          {book.author_name && (
+                            <p className="text-xs font-medium text-violet-300/90 truncate">
+                              {book.author_name}
+                            </p>
+                          )}
+
+                          {metaParts.length > 0 && (
+                            <p className="text-xs text-slate-400 font-mono tabular-nums truncate">
+                              {metaParts.join(' · ')}
+                            </p>
+                          )}
+
+                          <p className="text-xs text-slate-400 line-clamp-2 leading-relaxed">
+                            {book.overview || 'No description available.'}
+                          </p>
+                        </div>
+
+                        {/* Footer Action Row */}
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                          {book.in_library ? (
+                            book.has_file ? (
+                              <>
+                                <div className="min-w-0 space-y-0.5">
+                                  <div className="text-xs flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                                    <span className="text-emerald-400 font-medium">
+                                      In Library · Downloaded
+                                    </span>
+                                    <span className="text-slate-600">·</span>
+                                    <span className="text-slate-400">
+                                      {book.monitored ? 'Monitored' : 'Unmonitored'}
+                                    </span>
+                                  </div>
+                                  {fileStatsLine && (
+                                    <p className="text-[11px] font-mono tabular-nums text-slate-400 truncate">
+                                      {fileStatsLine}
+                                    </p>
+                                  )}
+                                </div>
+
+                                <button
+                                  type="button"
+                                  onClick={() => void handleLibraryBookSearch(book, true)}
+                                  disabled={isTriggeringSearch || !book.library_book_id}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#172030] border border-[#2b3952] text-xs font-medium text-slate-200 hover:bg-[#1e2a3f] disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+                                >
+                                  {isTriggeringSearch ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <ArrowUpCircle className="w-3.5 h-3.5 text-slate-400" />
+                                  )}
+                                  <span>Upgrade</span>
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <div className="text-xs flex flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0">
+                                  <span className="text-amber-400 font-medium">
+                                    In Library · Missing
+                                  </span>
+                                  <span className="text-slate-600">·</span>
+                                  <span className="text-slate-400">
+                                    {book.monitored ? 'Monitored' : 'Unmonitored'}
+                                  </span>
+                                </div>
+
+                                <button
+                                  type="button"
+                                  onClick={() => void handleLibraryBookSearch(book, false)}
+                                  disabled={isTriggeringSearch || !book.library_book_id}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#172030] border border-[#2b3952] text-xs font-medium text-slate-100 hover:bg-[#1e2a3f] disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+                                >
+                                  {isTriggeringSearch ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Search className="w-3.5 h-3.5 text-sky-400" />
+                                  )}
+                                  <span>Search Now</span>
+                                </button>
+                              </>
+                            )
+                          ) : (
+                            <>
+                              <span className="text-[11px] font-mono tabular-nums text-slate-500 truncate">
+                                ID {book.foreign_book_id}
+                              </span>
+
+                              <div className="flex items-center gap-2 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenBookOverride(book)}
+                                  disabled={isAdding || optionsLoading}
+                                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                                    isOverrideOpen
+                                      ? 'bg-[#1c283d] border-sky-500/50 text-sky-300'
+                                      : 'bg-[#172030] border-[#2b3952] text-slate-300 hover:bg-[#1e2a3f] hover:text-slate-100'
+                                  }`}
+                                >
+                                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                                  <span>Options</span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    draftDefaults && void submitAddBook(book, draftDefaults)
+                                  }
+                                  disabled={isAdding || !canQuickAdd}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-sky-500 text-slate-950 text-xs font-semibold hover:bg-sky-400 disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+                                >
+                                  {isAdding ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Plus className="w-3.5 h-3.5" />
+                                  )}
+                                  <span>Quick Add</span>
+                                </button>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Inline Card Feedback */}
+                    {notice && (
+                      <div
+                        className={`border-t border-[#1f293b] pt-2.5 text-xs flex items-center gap-1.5 ${
+                          notice.tone === 'success' ? 'text-emerald-400' : 'text-rose-400'
+                        }`}
+                      >
+                        {notice.tone === 'success' && <Check className="w-3.5 h-3.5 shrink-0" />}
+                        <span>{notice.text}</span>
+                      </div>
+                    )}
+
+                    {/* Inline Per-Book Override Panel */}
+                    {isOverrideOpen && overrideForm && (
+                      <div className="border-t border-[#1f293b] pt-3 space-y-3">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div className="space-y-1">
+                            <label
+                              htmlFor={`override-book-folder-${key}`}
+                              className="block text-[11px] font-medium text-slate-400"
+                            >
+                              Root Folder
+                            </label>
+                            <select
+                              id={`override-book-folder-${key}`}
+                              value={overrideForm.root_folder_path}
+                              onChange={(e) =>
+                                setOverrideForm((prev) =>
+                                  prev ? { ...prev, root_folder_path: e.target.value } : prev,
+                                )
+                              }
+                              className="w-full h-8 px-2 rounded-md bg-[#0b1019] border border-[#28354d] text-xs text-slate-100 font-mono focus:outline-none focus:border-sky-400/70"
+                            >
+                              {rootFolders.map((folder) => (
+                                <option key={folder.id} value={folder.path}>
+                                  {folder.name && folder.name !== folder.path
+                                    ? `${folder.name} — ${folder.path}`
+                                    : folder.path}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="space-y-1">
+                            <label
+                              htmlFor={`override-book-profile-${key}`}
+                              className="block text-[11px] font-medium text-slate-400"
+                            >
+                              Quality Profile
+                            </label>
+                            <select
+                              id={`override-book-profile-${key}`}
+                              value={overrideForm.quality_profile_id}
+                              onChange={(e) =>
+                                setOverrideForm((prev) =>
+                                  prev
+                                    ? { ...prev, quality_profile_id: Number(e.target.value) }
+                                    : prev,
+                                )
+                              }
+                              className="w-full h-8 px-2 rounded-md bg-[#0b1019] border border-[#28354d] text-xs text-slate-100 focus:outline-none focus:border-sky-400/70"
+                            >
+                              {qualityProfiles.map((profile) => (
+                                <option key={profile.id} value={profile.id}>
+                                  {profile.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          {metadataProfiles.length > 0 && (
+                            <div className="space-y-1">
+                              <label
+                                htmlFor={`override-book-metadata-${key}`}
+                                className="block text-[11px] font-medium text-slate-400"
+                              >
+                                Metadata Profile
+                              </label>
+                              <select
+                                id={`override-book-metadata-${key}`}
+                                value={overrideForm.chaptarr_metadata_profile_id}
+                                onChange={(e) =>
+                                  setOverrideForm((prev) =>
+                                    prev
+                                      ? {
+                                          ...prev,
+                                          chaptarr_metadata_profile_id: Number(e.target.value),
+                                        }
+                                      : prev,
+                                  )
+                                }
+                                className="w-full h-8 px-2 rounded-md bg-[#0b1019] border border-[#28354d] text-xs text-slate-100 focus:outline-none focus:border-sky-400/70"
+                              >
+                                {metadataProfiles.map((profile) => (
+                                  <option key={profile.id} value={profile.id}>
+                                    {profile.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+
+                          <div className="space-y-1">
+                            <label
+                              htmlFor={`override-book-monitor-${key}`}
+                              className="block text-[11px] font-medium text-slate-400"
+                            >
+                              Monitor
+                            </label>
+                            <select
+                              id={`override-book-monitor-${key}`}
+                              value={overrideForm.chaptarr_monitor}
+                              onChange={(e) =>
+                                setOverrideForm((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        chaptarr_monitor: e.target.value as ChaptarrMonitorOption,
+                                      }
+                                    : prev,
+                                )
+                              }
+                              className="w-full h-8 px-2 rounded-md bg-[#0b1019] border border-[#28354d] text-xs text-slate-100 focus:outline-none focus:border-sky-400/70"
+                            >
+                              {CHAPTARR_MONITOR_CHOICES.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex flex-wrap items-center gap-4">
+                            <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={overrideForm.monitored}
+                                onChange={(e) =>
+                                  setOverrideForm((prev) =>
+                                    prev ? { ...prev, monitored: e.target.checked } : prev,
+                                  )
+                                }
+                                className="rounded border-[#28354d] bg-[#0b1019] text-sky-500 focus:ring-sky-500/40"
+                              />
+                              <span>Monitored</span>
+                            </label>
+
+                            <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={overrideForm.search_on_add}
+                                onChange={(e) =>
+                                  setOverrideForm((prev) =>
+                                    prev ? { ...prev, search_on_add: e.target.checked } : prev,
+                                  )
+                                }
+                                className="rounded border-[#28354d] bg-[#0b1019] text-sky-500 focus:ring-sky-500/40"
+                              />
+                              <span>Search on add</span>
+                            </label>
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setOverrideItemKey(null);
+                                setOverrideForm(null);
+                              }}
+                              className="px-2.5 py-1.5 rounded-md text-xs text-slate-400 hover:text-slate-100 whitespace-nowrap"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              disabled={
+                                isAdding ||
+                                !overrideForm.root_folder_path.trim() ||
+                                overrideForm.quality_profile_id <= 0
+                              }
+                              onClick={() => void submitAddBook(book, overrideForm)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-sky-500 text-slate-950 text-xs font-semibold hover:bg-sky-400 disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+                            >
+                              {isAdding ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Plus className="w-3.5 h-3.5" />
+                              )}
+                              <span>
+                                {overrideForm.search_on_add ? 'Add & Search' : 'Add Book'}
                               </span>
                             </button>
                           </div>

@@ -1,9 +1,12 @@
 import type {
+  AddBookPayload,
+  AddedBookResult,
   AddedMovieResult,
   AddedSeriesResult,
   AddMoviePayload,
   AddSeriesPayload,
   AppSettings,
+  BookLookupResponse,
   DashboardData,
   Instance,
   InstanceActivityResponse,
@@ -251,6 +254,31 @@ export const api = {
   ) =>
     apiRequest<TriggerMovieSearchResponse>(
       `/api/instances/${instanceId}/series/${seriesId}/search`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ title, pass_type: passType }),
+      },
+    ),
+
+  lookupBooks: (instanceId: number, query: string) =>
+    apiRequest<BookLookupResponse>(
+      `/api/instances/${instanceId}/lookup/books?q=${encodeURIComponent(query)}`,
+    ),
+
+  addBook: (instanceId: number, payload: AddBookPayload) =>
+    apiRequest<{ book: AddedBookResult }>(`/api/instances/${instanceId}/books`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  triggerLibraryBookSearch: (
+    instanceId: number,
+    bookId: number,
+    title?: string,
+    passType: PassType = 'missing',
+  ) =>
+    apiRequest<TriggerMovieSearchResponse>(
+      `/api/instances/${instanceId}/books/${bookId}/search`,
       {
         method: 'POST',
         body: JSON.stringify({ title, pass_type: passType }),

@@ -453,15 +453,28 @@ export type SonarrMonitorOption =
   | 'pilot'
   | 'none';
 export type SonarrSeriesType = 'standard' | 'daily' | 'anime';
+export type ChaptarrMonitorOption =
+  | 'specificBook'
+  | 'all'
+  | 'future'
+  | 'missing'
+  | 'existing'
+  | 'none';
 
 export interface RootFolderOption {
   id: number;
+  name?: string | null;
   path: string;
   free_space_bytes: number | null;
   accessible: boolean;
 }
 
 export interface QualityProfileOption {
+  id: number;
+  name: string;
+}
+
+export interface MetadataProfileOption {
   id: number;
   name: string;
 }
@@ -475,6 +488,8 @@ export interface InstanceAddDefaults {
   sonarr_monitor: SonarrMonitorOption;
   sonarr_series_type: SonarrSeriesType;
   sonarr_season_folder: boolean;
+  chaptarr_metadata_profile_id: number;
+  chaptarr_monitor: ChaptarrMonitorOption;
   updated_at?: string;
 }
 
@@ -483,6 +498,7 @@ export interface InstanceAddOptionsResponse {
   app_type?: AppType;
   root_folders: RootFolderOption[];
   quality_profiles: QualityProfileOption[];
+  metadata_profiles?: MetadataProfileOption[];
   defaults: InstanceAddDefaults;
   has_saved_defaults: boolean;
 }
@@ -585,6 +601,58 @@ export interface AddedSeriesResult {
   year: number | null;
   monitored: boolean;
   season_count: number;
+  search_triggered: boolean;
+}
+
+export interface BookLookupItem {
+  foreign_book_id: string;
+  foreign_edition_id: string | null;
+  title: string;
+  author_name: string | null;
+  foreign_author_id: string | null;
+  year: number | null;
+  release_date: string | null;
+  overview: string | null;
+  page_count: number | null;
+  genres: string[];
+  rating: number | null;
+  format_hint: 'ebook' | 'audiobook' | 'unknown';
+  series_title: string | null;
+  poster_url: string | null;
+  in_library: boolean;
+  library_book_id: number | null;
+  library_author_id: number | null;
+  has_file: boolean;
+  book_file_count: number;
+  size_on_disk_bytes: number | null;
+  monitored: boolean;
+}
+
+export interface BookLookupResponse {
+  instance_id: number;
+  query: string;
+  results: BookLookupItem[];
+}
+
+export interface AddBookPayload {
+  foreign_book_id: string;
+  lookup_hint?: string;
+  root_folder_path: string;
+  quality_profile_id: number;
+  metadata_profile_id: number;
+  monitor: ChaptarrMonitorOption;
+  monitored: boolean;
+  search_on_add: boolean;
+}
+
+export interface AddedBookResult {
+  library_book_id: number;
+  library_author_id: number | null;
+  foreign_book_id: string;
+  title: string;
+  author_name: string | null;
+  year: number | null;
+  monitored: boolean;
   search_triggered: boolean;
 }
 

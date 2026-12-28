@@ -3,16 +3,20 @@ import { maskApiKey } from './security.ts';
 import type {
   ActivityQueueItem,
   ActivityTaskItem,
+  AddBookRequestInput,
+  AddedBookResult,
   AddedMovieResult,
   AddedSeriesResult,
   AddMovieRequestInput,
   AddSeriesRequestInput,
   ApiVersion,
   AppType,
+  BookLookupItem,
   CommandResult,
   InstanceRecord,
   MediaItem,
   MediaType,
+  MetadataProfileOption,
   MovieLookupItem,
   QualityProfileOption,
   QueueStatus,
@@ -2598,6 +2602,563 @@ export class ReadarrClient extends BaseArrClient {
       );
     }
     return this.postCommand({ name: 'BookSearch', bookIds: [item.rawId] });
+  }
+
+  async triggerBookSearchById(bookId: number): Promise<CommandResult> {
+    if (!Number.isSafeInteger(bookId) || bookId <= 0) {
+      throw new ArrApiError('Invalid book ID for BookSearch', 400, '/command');
+    }
+    return this.postCommand({ name: 'BookSearch', bookIds: [bookId] });
+  }
+
+  async getRootFolders(): Promise<RootFolderOption[]> {
+    const data = await this.requestJson('GET', '/rootfolder');
+    if (!Array.isArray(data)) {
+      throw new ArrApiError(
+        `Expected root folder list from ${this.appType} /rootfolder`,
+        null,
+        '/rootfolder',
+      );
+    }
+    const folders: RootFolderOption[] = [];
+    for (const raw of data) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const obj = raw as Record<string, unknown>;
+      const id = typeof obj.id === 'number' ? obj.id : folders.length + 1;
+      const folderPath = typeof obj.path === 'string' ? obj.path.trim() : '';
+      if (!folderPath) continue;
+      const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : null;
+      folders.push({
+        id,
+        name,
+        path: folderPath,
+        free_space_bytes:
+          typeof obj.freeSpace === 'number' && Number.isFinite(obj.freeSpace)
+            ? obj.freeSpace
+            : null,
+        accessible: obj.accessible !== false,
+      });
+    }
+    return folders;
+  }
+
+  async getQualityProfileOptions(): Promise<QualityProfileOption[]> {
+    const data = await this.requestJson('GET', '/qualityprofile');
+    if (!Array.isArray(data)) {
+      throw new ArrApiError(
+        `Expected profile list from ${this.appType} /qualityprofile`,
+        null,
+        '/qualityprofile',
+      );
+    }
+    const profiles: QualityProfileOption[] = [];
+    for (const raw of data) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const obj = raw as Record<string, unknown>;
+      if (typeof obj.id !== 'number') continue;
+      const name =
+        typeof obj.name === 'string' && obj.name.trim()
+          ? obj.name.trim()
+          : `Profile #${obj.id}`;
+      profiles.push({ id: obj.id, name });
+    }
+    return profiles;
+  }
+
+  async getMetadataProfileOptions(): Promise<MetadataProfileOption[]> {
+    const data = await this.requestJson('GET', '/metadataprofile');
+    if (!Array.isArray(data)) {
+      return [];
+    }
+    const profiles: MetadataProfileOption[] = [];
+    for (const raw of data) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const obj = raw as Record<string, unknown>;
+      if (typeof obj.id !== 'number') continue;
+      const name =
+        typeof obj.name === 'string' && obj.name.trim()
+          ? obj.name.trim()
+          : `Metadata #${obj.id}`;
+      profiles.push({ id: obj.id, name });
+    }
+    return profiles;
+  }
+
+  private sanitizeHttpUrl(raw: unknown): string | null {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return null;
+      }
+      return parsed.toString();
+    } catch {
+      return null;
+    }
+  }
+
+  private cleanOverviewText(raw: unknown): string | null {
+    if (typeof raw !== 'string') return null;
+    const cleaned = raw
+      .replace(/<[^>]*>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return cleaned || null;
+  }
+
+  private extractBookCoverUrl(book: Record<string, unknown>): string | null {
+    const direct =
+      this.sanitizeHttpUrl(book.remoteCover) ?? this.sanitizeHttpUrl(book.remotePoster);
+    if (direct) return direct;
+
+    const inspectImages = (images: unknown): string | null => {
+      if (!Array.isArray(images)) return null;
+      for (const rawImg of images) {
+        if (!rawImg || typeof rawImg !== 'object' || Array.isArray(rawImg)) continue;
+        const img = rawImg as Record<string, unknown>;
+        const coverType =
+          typeof img.coverType === 'string' ? img.coverType.toLowerCase() : '';
+        if (coverType === 'cover' || coverType === 'poster' || coverType === '') {
+          const url = this.sanitizeHttpUrl(img.remoteUrl) ?? this.sanitizeHttpUrl(img.url);
+          if (url) return url;
+        }
+      }
+      return null;
+    };
+
+    const fromBook = inspectImages(book.images);
+    if (fromBook) return fromBook;
+
+    if (Array.isArray(book.editions)) {
+      for (const rawEd of book.editions) {
+        if (!rawEd || typeof rawEd !== 'object' || Array.isArray(rawEd)) continue;
+        const ed = rawEd as Record<string, unknown>;
+        const fromEd =
+          this.sanitizeHttpUrl(ed.remoteCover) ?? inspectImages(ed.images);
+        if (fromEd) return fromEd;
+      }
+    }
+    return null;
+  }
+
+  private extractBookRating(book: Record<string, unknown>): number | null {
+    const ratings = book.ratings;
+    if (!ratings || typeof ratings !== 'object' || Array.isArray(ratings)) return null;
+    const val = (ratings as Record<string, unknown>).value;
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+      return Math.round(val * 10) / 10;
+    }
+    return null;
+  }
+
+  private extractBookStats(book: Record<string, unknown>): {
+    hasFile: boolean;
+    bookFileCount: number;
+    sizeOnDiskBytes: number | null;
+  } {
+    const stats =
+      book.statistics && typeof book.statistics === 'object' && !Array.isArray(book.statistics)
+        ? (book.statistics as Record<string, unknown>)
+        : null;
+
+    const rawFileCount = stats?.bookFileCount ?? book.bookFileCount;
+    const bookFileCount =
+      typeof rawFileCount === 'number' && Number.isFinite(rawFileCount) && rawFileCount >= 0
+        ? Math.round(rawFileCount)
+        : 0;
+
+    const rawSize = stats?.sizeOnDisk ?? book.sizeOnDisk;
+    const sizeOnDiskBytes =
+      typeof rawSize === 'number' && Number.isFinite(rawSize) && rawSize > 0 ? rawSize : null;
+
+    const hasFile = bookFileCount > 0 || (sizeOnDiskBytes !== null && sizeOnDiskBytes > 0);
+    return { hasFile, bookFileCount, sizeOnDiskBytes };
+  }
+
+  private extractBookAuthorInfo(book: Record<string, unknown>): {
+    authorName: string | null;
+    foreignAuthorId: string | null;
+    libraryAuthorId: number | null;
+  } {
+    const authorObj =
+      book.author && typeof book.author === 'object' && !Array.isArray(book.author)
+        ? (book.author as Record<string, unknown>)
+        : null;
+
+    let authorName: string | null = null;
+    if (authorObj) {
+      if (typeof authorObj.authorName === 'string' && authorObj.authorName.trim()) {
+        authorName = authorObj.authorName.trim();
+      } else if (typeof authorObj.name === 'string' && authorObj.name.trim()) {
+        authorName = authorObj.name.trim();
+      }
+    }
+
+    const rawForeignAuthorId = authorObj?.foreignAuthorId ?? book.foreignAuthorId;
+    const foreignAuthorId =
+      typeof rawForeignAuthorId === 'string' && rawForeignAuthorId.trim()
+        ? rawForeignAuthorId.trim()
+        : typeof rawForeignAuthorId === 'number' && Number.isSafeInteger(rawForeignAuthorId)
+          ? String(rawForeignAuthorId)
+          : null;
+
+    const rawAuthorId =
+      typeof authorObj?.id === 'number' && authorObj.id > 0
+        ? authorObj.id
+        : typeof book.authorId === 'number' && book.authorId > 0
+          ? book.authorId
+          : null;
+
+    return {
+      authorName,
+      foreignAuthorId,
+      libraryAuthorId: rawAuthorId,
+    };
+  }
+
+  private async getBookById(bookId: number): Promise<Record<string, unknown> | null> {
+    const data = await this.requestJson('GET', `/book/${bookId}`);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return null;
+    }
+    return data as Record<string, unknown>;
+  }
+
+  async lookupBooks(term: string): Promise<BookLookupItem[]> {
+    const trimmed = term.trim();
+    if (!trimmed) return [];
+
+    const data = await this.requestJson('GET', '/book/lookup', {
+      params: { term: trimmed },
+    });
+    if (!Array.isArray(data)) {
+      throw new ArrApiError(
+        `Expected book lookup array from ${this.appType} /book/lookup`,
+        null,
+        '/book/lookup',
+      );
+    }
+
+    const results: BookLookupItem[] = [];
+    const seenIds = new Set<string>();
+
+    for (const raw of data) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const book = raw as Record<string, unknown>;
+
+      const rawForeignId = book.foreignBookId;
+      const foreignBookId =
+        typeof rawForeignId === 'string' && rawForeignId.trim()
+          ? rawForeignId.trim()
+          : typeof rawForeignId === 'number' && Number.isSafeInteger(rawForeignId)
+            ? String(rawForeignId)
+            : '';
+      if (!foreignBookId || seenIds.has(foreignBookId)) continue;
+      seenIds.add(foreignBookId);
+
+      const title =
+        typeof book.title === 'string' && book.title.trim()
+          ? book.title.trim()
+          : `Book #${foreignBookId}`;
+
+      const editions = Array.isArray(book.editions)
+        ? book.editions.filter(
+            (e): e is Record<string, unknown> =>
+              Boolean(e) && typeof e === 'object' && !Array.isArray(e),
+          )
+        : [];
+      const primaryEdition =
+        editions.find((e) => e.monitored === true) ?? editions[0] ?? null;
+
+      const rawEdId = primaryEdition?.foreignEditionId ?? book.foreignEditionId;
+      const foreignEditionId =
+        typeof rawEdId === 'string' && rawEdId.trim()
+          ? rawEdId.trim()
+          : typeof rawEdId === 'number' && Number.isSafeInteger(rawEdId)
+            ? String(rawEdId)
+            : null;
+
+      const releaseDate =
+        typeof book.releaseDate === 'string' && book.releaseDate.trim()
+          ? book.releaseDate.trim()
+          : null;
+      let year: number | null = null;
+      if (releaseDate) {
+        const parsedMs = Date.parse(releaseDate);
+        if (!Number.isNaN(parsedMs)) {
+          const y = new Date(parsedMs).getUTCFullYear();
+          if (y >= 1000 && y <= 2200) year = y;
+        }
+      }
+
+      const rawPages = book.pageCount ?? primaryEdition?.pageCount;
+      const pageCount =
+        typeof rawPages === 'number' && Number.isFinite(rawPages) && rawPages > 0
+          ? Math.round(rawPages)
+          : null;
+
+      const genres = Array.isArray(book.genres)
+        ? book.genres
+            .filter((g): g is string => typeof g === 'string' && g.trim().length > 0)
+            .map((g) => g.trim())
+            .slice(0, 4)
+        : [];
+
+      const seriesTitle =
+        typeof book.seriesTitle === 'string' && book.seriesTitle.trim()
+          ? book.seriesTitle.trim()
+          : null;
+
+      const overview =
+        this.cleanOverviewText(book.overview) ??
+        this.cleanOverviewText(primaryEdition?.overview);
+
+      const authorInfo = this.extractBookAuthorInfo(book);
+
+      const libraryId =
+        typeof book.id === 'number' && Number.isSafeInteger(book.id) && book.id > 0
+          ? book.id
+          : null;
+      const inLibrary = libraryId !== null;
+      const stats = inLibrary
+        ? this.extractBookStats(book)
+        : { hasFile: false, bookFileCount: 0, sizeOnDiskBytes: null };
+
+      results.push({
+        foreign_book_id: foreignBookId,
+        foreign_edition_id: foreignEditionId,
+        title,
+        author_name: authorInfo.authorName,
+        foreign_author_id: authorInfo.foreignAuthorId,
+        year,
+        release_date: releaseDate,
+        overview,
+        page_count: pageCount,
+        genres,
+        rating: this.extractBookRating(book),
+        format_hint: detectChaptarrFormat(book),
+        series_title: seriesTitle,
+        poster_url: this.extractBookCoverUrl(book),
+        in_library: inLibrary,
+        library_book_id: libraryId,
+        library_author_id: authorInfo.libraryAuthorId,
+        has_file: stats.hasFile,
+        book_file_count: stats.bookFileCount,
+        size_on_disk_bytes: stats.sizeOnDiskBytes,
+        monitored: inLibrary && book.monitored === true,
+      });
+
+      if (results.length >= 30) break;
+    }
+
+    // Hydrate matched library books via GET /book/{id} in small parallel batches
+    // so bookFileCount and sizeOnDisk reflect actual downloaded files.
+    const matchedIds = Array.from(
+      new Set(
+        results
+          .map((item) => item.library_book_id)
+          .filter((id): id is number => id !== null && id > 0),
+      ),
+    );
+
+    if (matchedIds.length > 0) {
+      const hydratedById = new Map<number, Record<string, unknown>>();
+      const batchSize = 6;
+      for (let idx = 0; idx < matchedIds.length; idx += batchSize) {
+        const chunk = matchedIds.slice(idx, idx + batchSize);
+        const settled = await Promise.allSettled(
+          chunk.map(async (bookId) => ({
+            bookId,
+            record: await this.getBookById(bookId),
+          })),
+        );
+        for (const outcome of settled) {
+          if (outcome.status === 'fulfilled' && outcome.value.record) {
+            hydratedById.set(outcome.value.bookId, outcome.value.record);
+          }
+        }
+      }
+
+      for (const item of results) {
+        if (item.library_book_id === null) continue;
+        const fullBook = hydratedById.get(item.library_book_id);
+        if (!fullBook) continue;
+
+        const stats = this.extractBookStats(fullBook);
+        item.has_file = stats.hasFile;
+        item.book_file_count = stats.bookFileCount;
+        item.size_on_disk_bytes = stats.sizeOnDiskBytes;
+
+        if (typeof fullBook.monitored === 'boolean') {
+          item.monitored = fullBook.monitored;
+        }
+        const authorInfo = this.extractBookAuthorInfo(fullBook);
+        if (authorInfo.libraryAuthorId !== null) {
+          item.library_author_id = authorInfo.libraryAuthorId;
+        }
+        if (!item.author_name && authorInfo.authorName) {
+          item.author_name = authorInfo.authorName;
+        }
+      }
+    }
+
+    return results;
+  }
+
+  private async findCanonicalBook(
+    foreignBookId: string,
+    lookupHint?: string,
+  ): Promise<Record<string, unknown> | null> {
+    const terms: string[] = [foreignBookId];
+    if (lookupHint && lookupHint.trim() && lookupHint.trim() !== foreignBookId) {
+      terms.push(lookupHint.trim());
+    }
+
+    for (const term of terms) {
+      try {
+        const raw = await this.requestJson('GET', '/book/lookup', {
+          params: { term },
+        });
+        if (!Array.isArray(raw)) continue;
+        const list = raw.filter(
+          (entry): entry is Record<string, unknown> =>
+            Boolean(entry) && typeof entry === 'object' && !Array.isArray(entry),
+        );
+        const exact = list.find((entry) => String(entry.foreignBookId ?? '') === foreignBookId);
+        if (exact) return exact;
+      } catch {
+        // Try next lookup term if this query fails
+      }
+    }
+    return null;
+  }
+
+  async addBook(input: AddBookRequestInput): Promise<AddedBookResult> {
+    const foreignBookId = input.foreign_book_id.trim();
+    if (!foreignBookId || foreignBookId.length > 128) {
+      throw new ArrApiError('A valid foreignBookId is required.', 400, '/book');
+    }
+
+    const lookedUp = await this.findCanonicalBook(foreignBookId, input.lookup_hint);
+    if (!lookedUp) {
+      throw new ArrApiError(
+        `Could not find book "${foreignBookId}" via ${this.appType} lookup.`,
+        404,
+        '/book/lookup',
+      );
+    }
+
+    if (typeof lookedUp.id === 'number' && lookedUp.id > 0) {
+      throw new ArrApiError(
+        `"${String(lookedUp.title ?? foreignBookId)}" is already in your ${this.appType} library.`,
+        409,
+        '/book',
+      );
+    }
+
+    const title =
+      typeof lookedUp.title === 'string' && lookedUp.title.trim()
+        ? lookedUp.title.trim()
+        : `Book #${foreignBookId}`;
+
+    const rawEditions = Array.isArray(lookedUp.editions)
+      ? lookedUp.editions.filter(
+          (e): e is Record<string, unknown> =>
+            Boolean(e) && typeof e === 'object' && !Array.isArray(e),
+        )
+      : [];
+    const hasMonitoredEdition = rawEditions.some((ed) => ed.monitored === true);
+    const editions = rawEditions.map((ed, idx) => ({
+      ...ed,
+      monitored: hasMonitoredEdition ? ed.monitored === true : idx === 0,
+    }));
+
+    const existingAuthorObj =
+      lookedUp.author && typeof lookedUp.author === 'object' && !Array.isArray(lookedUp.author)
+        ? ({ ...(lookedUp.author as Record<string, unknown>) } as Record<string, unknown>)
+        : {};
+
+    const authorMonitorMode =
+      input.monitor === 'specificBook' ? 'none' : input.monitor;
+    const authorMonitored =
+      input.monitor === 'specificBook'
+        ? input.monitored
+        : input.monitor !== 'none' || input.monitored;
+
+    const authorPayload: Record<string, unknown> = {
+      ...existingAuthorObj,
+      qualityProfileId: input.quality_profile_id,
+      metadataProfileId: input.metadata_profile_id,
+      rootFolderPath: input.root_folder_path.trim(),
+      monitored: authorMonitored,
+      addOptions: {
+        monitor: authorMonitorMode,
+        booksToMonitor: input.monitored ? [foreignBookId] : [],
+        monitored: authorMonitored,
+        searchForMissingBooks: false,
+      },
+    };
+
+    const payload: Record<string, unknown> = {
+      ...lookedUp,
+      title,
+      foreignBookId,
+      monitored: input.monitored,
+      anyEditionOk: true,
+      editions,
+      author: authorPayload,
+      addOptions: {
+        searchForNewBook: input.search_on_add,
+      },
+    };
+
+    // Strip any zero/stale ID fields so Chaptarr treats this as a fresh create
+    delete payload.id;
+
+    const createdRaw = await this.requestJson('POST', '/book', { body: payload });
+    if (!createdRaw || typeof createdRaw !== 'object' || Array.isArray(createdRaw)) {
+      throw new ArrApiError(
+        `Unexpected response from ${this.appType} when adding "${title}"`,
+        null,
+        '/book',
+      );
+    }
+
+    const created = createdRaw as Record<string, unknown>;
+    const createdId = typeof created.id === 'number' ? created.id : 0;
+    const authorInfo = this.extractBookAuthorInfo(created);
+    const fallbackAuthor = this.extractBookAuthorInfo(lookedUp);
+
+    let createdYear: number | null = null;
+    const rel =
+      typeof created.releaseDate === 'string'
+        ? created.releaseDate
+        : typeof lookedUp.releaseDate === 'string'
+          ? lookedUp.releaseDate
+          : null;
+    if (rel) {
+      const ms = Date.parse(rel);
+      if (!Number.isNaN(ms)) {
+        const y = new Date(ms).getUTCFullYear();
+        if (y >= 1000 && y <= 2200) createdYear = y;
+      }
+    }
+
+    return {
+      library_book_id: createdId,
+      library_author_id: authorInfo.libraryAuthorId ?? fallbackAuthor.libraryAuthorId,
+      foreign_book_id: foreignBookId,
+      title:
+        typeof created.title === 'string' && created.title.trim()
+          ? created.title.trim()
+          : title,
+      author_name: authorInfo.authorName ?? fallbackAuthor.authorName,
+      year: createdYear,
+      monitored: created.monitored === true,
+      search_triggered: input.search_on_add,
+    };
   }
 }
 
