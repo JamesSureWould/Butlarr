@@ -17,6 +17,7 @@ import { api } from '../api';
 import {
   APP_THEME_BY_TYPE,
   type BookLookupItem,
+  type ChaptarrMediaFormat,
   type ChaptarrMonitorOption,
   type Instance,
   type InstanceAddDefaults,
@@ -74,6 +75,27 @@ const CHAPTARR_MONITOR_CHOICES: { value: ChaptarrMonitorOption; label: string }[
   { value: 'existing', label: 'Existing Books' },
   { value: 'none', label: 'None' },
 ];
+
+const CHAPTARR_MEDIA_FORMAT_CHOICES: { value: ChaptarrMediaFormat; label: string }[] = [
+  { value: 'both', label: 'Ebook & Audiobook' },
+  { value: 'ebook', label: 'Ebook Only' },
+  { value: 'audiobook', label: 'Audiobook Only' },
+];
+
+function formatBookMonitorLabel(book: BookLookupItem): string {
+  const hasDual =
+    typeof book.ebook_monitored === 'boolean' ||
+    typeof book.audiobook_monitored === 'boolean';
+  if (hasDual) {
+    if (book.ebook_monitored && book.audiobook_monitored) {
+      return 'Monitored (Ebook & Audio)';
+    }
+    if (book.ebook_monitored) return 'Monitored (Ebook)';
+    if (book.audiobook_monitored) return 'Monitored (Audio)';
+    return book.monitored ? 'Monitored' : 'Unmonitored';
+  }
+  return book.monitored ? 'Monitored' : 'Unmonitored';
+}
 
 function formatBytes(bytes: number | null): string {
   if (bytes === null || !Number.isFinite(bytes) || bytes < 0) return '';
@@ -154,7 +176,8 @@ function defaultsEqual(
   }
   return (
     a.chaptarr_metadata_profile_id === b.chaptarr_metadata_profile_id &&
-    a.chaptarr_monitor === b.chaptarr_monitor
+    a.chaptarr_monitor === b.chaptarr_monitor &&
+    a.chaptarr_media_format === b.chaptarr_media_format
   );
 }
 
@@ -461,6 +484,7 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
       sonarr_season_folder: true,
       chaptarr_metadata_profile_id: metadataProfiles[0]?.id ?? 1,
       chaptarr_monitor: 'specificBook',
+      chaptarr_media_format: 'both',
     };
 
   const handleOpenMovieOverride = (movie: MovieLookupItem) => {
@@ -690,6 +714,7 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
             ? config.chaptarr_metadata_profile_id
             : (metadataProfiles[0]?.id ?? 1),
         monitor: config.chaptarr_monitor,
+        media_format: config.chaptarr_media_format,
         monitored: config.monitored,
         search_on_add: config.search_on_add,
       });
@@ -703,6 +728,9 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                 library_book_id: added.library_book_id,
                 library_author_id: added.library_author_id,
                 monitored: added.monitored,
+                ebook_monitored: added.ebook_monitored ?? item.ebook_monitored ?? null,
+                audiobook_monitored:
+                  added.audiobook_monitored ?? item.audiobook_monitored ?? null,
                 has_file: false,
                 book_file_count: 0,
               }
@@ -1166,9 +1194,13 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                         ? 'lg:grid-cols-3'
                         : scope === 'tv'
                           ? 'lg:grid-cols-4'
-                          : metadataProfiles.length > 0
-                            ? 'lg:grid-cols-4'
-                            : 'lg:grid-cols-3'
+                          : selectedInstance?.app_type === 'chaptarr'
+                            ? metadataProfiles.length > 0
+                              ? 'lg:grid-cols-5'
+                              : 'lg:grid-cols-4'
+                            : metadataProfiles.length > 0
+                              ? 'lg:grid-cols-4'
+                              : 'lg:grid-cols-3'
                     }`}
                   >
                     <div className="space-y-1">
@@ -1363,7 +1395,7 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                             htmlFor="quick-add-chaptarr-monitor"
                             className="block text-[11px] font-medium text-slate-400"
                           >
-                            Monitor
+                            Monitor Scope
                           </label>
                           <select
                             id="quick-add-chaptarr-monitor"
@@ -1387,6 +1419,39 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                             ))}
                           </select>
                         </div>
+
+                        {selectedInstance?.app_type === 'chaptarr' && (
+                          <div className="space-y-1">
+                            <label
+                              htmlFor="quick-add-chaptarr-format"
+                              className="block text-[11px] font-medium text-slate-400"
+                            >
+                              Monitor Format
+                            </label>
+                            <select
+                              id="quick-add-chaptarr-format"
+                              value={draftDefaults.chaptarr_media_format}
+                              onChange={(e) =>
+                                setDraftDefaults((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        chaptarr_media_format: e.target
+                                          .value as ChaptarrMediaFormat,
+                                      }
+                                    : prev,
+                                )
+                              }
+                              className="w-full h-9 px-2.5 rounded-md bg-[#0b1019] border border-[#28354d] text-xs text-slate-100 focus:outline-none focus:border-sky-400/70"
+                            >
+                              {CHAPTARR_MEDIA_FORMAT_CHOICES.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
                       </>
                     )}
                   </div>
@@ -2512,7 +2577,7 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                                     </span>
                                     <span className="text-slate-600">·</span>
                                     <span className="text-slate-400">
-                                      {book.monitored ? 'Monitored' : 'Unmonitored'}
+                                      {formatBookMonitorLabel(book)}
                                     </span>
                                   </div>
                                   {fileStatsLine && (
@@ -2544,7 +2609,7 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                                   </span>
                                   <span className="text-slate-600">·</span>
                                   <span className="text-slate-400">
-                                    {book.monitored ? 'Monitored' : 'Unmonitored'}
+                                    {formatBookMonitorLabel(book)}
                                   </span>
                                 </div>
 
@@ -2713,7 +2778,7 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                               htmlFor={`override-book-monitor-${key}`}
                               className="block text-[11px] font-medium text-slate-400"
                             >
-                              Monitor
+                              Monitor Scope
                             </label>
                             <select
                               id={`override-book-monitor-${key}`}
@@ -2737,6 +2802,39 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                               ))}
                             </select>
                           </div>
+
+                          {selectedInstance?.app_type === 'chaptarr' && (
+                            <div className="space-y-1">
+                              <label
+                                htmlFor={`override-book-format-${key}`}
+                                className="block text-[11px] font-medium text-slate-400"
+                              >
+                                Monitor Format
+                              </label>
+                              <select
+                                id={`override-book-format-${key}`}
+                                value={overrideForm.chaptarr_media_format}
+                                onChange={(e) =>
+                                  setOverrideForm((prev) =>
+                                    prev
+                                      ? {
+                                          ...prev,
+                                          chaptarr_media_format: e.target
+                                            .value as ChaptarrMediaFormat,
+                                        }
+                                      : prev,
+                                  )
+                                }
+                                className="w-full h-8 px-2 rounded-md bg-[#0b1019] border border-[#28354d] text-xs text-slate-100 focus:outline-none focus:border-sky-400/70"
+                              >
+                                {CHAPTARR_MEDIA_FORMAT_CHOICES.map((opt) => (
+                                  <option key={opt.value} value={opt.value}>
+                                    {opt.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
                         </div>
 
                         <div className="flex flex-wrap items-center justify-between gap-3">

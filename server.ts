@@ -19,6 +19,7 @@ import { maskApiKey, validateArrUrl } from './server/security.ts';
 import {
   ALLOWED_SEARCH_TARGETS_BY_APP,
   APP_TYPES,
+  CHAPTARR_MEDIA_FORMATS,
   CHAPTARR_MONITOR_OPTIONS,
   DEFAULT_API_VERSION_BY_APP,
   DEFAULT_SEARCH_TARGET_BY_APP,
@@ -27,6 +28,7 @@ import {
   SONARR_SERIES_TYPES,
   type ApiVersion,
   type AppType,
+  type ChaptarrMediaFormat,
   type ChaptarrMonitorOption,
   type DashboardTimerStyle,
   type InstanceCreateInput,
@@ -164,6 +166,13 @@ function isChaptarrMonitorOption(val: unknown): val is ChaptarrMonitorOption {
   return (
     typeof val === 'string' &&
     (CHAPTARR_MONITOR_OPTIONS as readonly string[]).includes(val)
+  );
+}
+
+function isChaptarrMediaFormat(val: unknown): val is ChaptarrMediaFormat {
+  return (
+    typeof val === 'string' &&
+    (CHAPTARR_MEDIA_FORMATS as readonly string[]).includes(val)
   );
 }
 
@@ -1085,6 +1094,13 @@ async function startServer(): Promise<void> {
         saved.chaptarr_metadata_profile_id > 0 &&
         metadataProfiles.some((m) => m.id === saved.chaptarr_metadata_profile_id);
 
+      const inferredMediaFormat: ChaptarrMediaFormat =
+        inst.search_target === 'ebooks'
+          ? 'ebook'
+          : inst.search_target === 'audiobooks'
+            ? 'audiobook'
+            : 'both';
+
       const effectiveDefaults = {
         root_folder_path: savedFolderValid
           ? saved.root_folder_path
@@ -1102,6 +1118,7 @@ async function startServer(): Promise<void> {
           ? saved.chaptarr_metadata_profile_id
           : (metadataProfiles[0]?.id ?? saved?.chaptarr_metadata_profile_id ?? 0),
         chaptarr_monitor: saved?.chaptarr_monitor ?? ('specificBook' as const),
+        chaptarr_media_format: saved?.chaptarr_media_format ?? inferredMediaFormat,
       };
 
       res.json({
@@ -1190,6 +1207,9 @@ async function startServer(): Promise<void> {
     const chaptarrMonitor = isChaptarrMonitorOption(body.chaptarr_monitor)
       ? body.chaptarr_monitor
       : undefined;
+    const chaptarrMediaFormat = isChaptarrMediaFormat(body.chaptarr_media_format)
+      ? body.chaptarr_media_format
+      : undefined;
 
     try {
       const saved = store.upsertInstanceAddDefaults(inst.id, {
@@ -1203,6 +1223,7 @@ async function startServer(): Promise<void> {
         sonarr_season_folder: sonarrSeasonFolder,
         chaptarr_metadata_profile_id: chaptarrMetadataProfileId,
         chaptarr_monitor: chaptarrMonitor,
+        chaptarr_media_format: chaptarrMediaFormat,
       });
       logger.info(
         'search',
@@ -1802,6 +1823,15 @@ async function startServer(): Promise<void> {
     const monitor: ChaptarrMonitorOption = isChaptarrMonitorOption(body.monitor)
       ? body.monitor
       : 'specificBook';
+    const defaultFormat: ChaptarrMediaFormat =
+      inst.search_target === 'ebooks'
+        ? 'ebook'
+        : inst.search_target === 'audiobooks'
+          ? 'audiobook'
+          : 'both';
+    const mediaFormat: ChaptarrMediaFormat = isChaptarrMediaFormat(body.media_format)
+      ? body.media_format
+      : defaultFormat;
     const monitored = parseOptionalBoolean(body.monitored) ?? true;
     const searchOnAdd = parseOptionalBoolean(body.search_on_add) ?? true;
 
@@ -1821,6 +1851,7 @@ async function startServer(): Promise<void> {
         quality_profile_id: qualityProfileId,
         metadata_profile_id: metadataProfileId,
         monitor,
+        media_format: mediaFormat,
         monitored,
         search_on_add: searchOnAdd,
       });

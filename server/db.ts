@@ -4,6 +4,7 @@ import Database from 'better-sqlite3';
 import {
   ALLOWED_API_VERSIONS_BY_APP,
   ALLOWED_SEARCH_TARGETS_BY_APP,
+  CHAPTARR_MEDIA_FORMATS,
   CHAPTARR_MONITOR_OPTIONS,
   DEFAULT_API_VERSION_BY_APP,
   DEFAULT_SEARCH_TARGET_BY_APP,
@@ -12,6 +13,7 @@ import {
   type ApiVersion,
   type AppSettings,
   type AppType,
+  type ChaptarrMediaFormat,
   type ChaptarrMonitorOption,
   type DashboardTimerStyle,
   type InstanceAddDefaults,
@@ -1678,6 +1680,13 @@ export class DatabaseStore {
         ? (rawChaptarrMonitor as ChaptarrMonitorOption)
         : 'specificBook';
 
+    const rawChaptarrMediaFormat = parsedExtra.chaptarr_media_format;
+    const chaptarrMediaFormat: ChaptarrMediaFormat =
+      typeof rawChaptarrMediaFormat === 'string' &&
+      (CHAPTARR_MEDIA_FORMATS as readonly string[]).includes(rawChaptarrMediaFormat)
+        ? (rawChaptarrMediaFormat as ChaptarrMediaFormat)
+        : 'both';
+
     return {
       instance_id: row.instance_id,
       root_folder_path: row.root_folder_path,
@@ -1695,6 +1704,7 @@ export class DatabaseStore {
       sonarr_season_folder: sonarrSeasonFolder,
       chaptarr_metadata_profile_id: chaptarrMetadataProfileId,
       chaptarr_monitor: chaptarrMonitor,
+      chaptarr_media_format: chaptarrMediaFormat,
       updated_at: row.updated_at,
     };
   }
@@ -1756,12 +1766,19 @@ export class DatabaseStore {
         ? input.chaptarr_monitor
         : (existing?.chaptarr_monitor ?? 'specificBook');
 
+    const chaptarrMediaFormat: ChaptarrMediaFormat =
+      input.chaptarr_media_format &&
+      (CHAPTARR_MEDIA_FORMATS as readonly string[]).includes(input.chaptarr_media_format)
+        ? input.chaptarr_media_format
+        : (existing?.chaptarr_media_format ?? 'both');
+
     const extraJson = JSON.stringify({
       sonarr_monitor: sonarrMonitor,
       sonarr_series_type: sonarrSeriesType,
       sonarr_season_folder: sonarrSeasonFolder,
       chaptarr_metadata_profile_id: chaptarrMetadataProfileId,
       chaptarr_monitor: chaptarrMonitor,
+      chaptarr_media_format: chaptarrMediaFormat,
     });
     const now = utcNowIso();
 

@@ -460,6 +460,7 @@ export type ChaptarrMonitorOption =
   | 'missing'
   | 'existing'
   | 'none';
+export type ChaptarrMediaFormat = 'both' | 'ebook' | 'audiobook';
 
 export interface RootFolderOption {
   id: number;
@@ -490,6 +491,7 @@ export interface InstanceAddDefaults {
   sonarr_season_folder: boolean;
   chaptarr_metadata_profile_id: number;
   chaptarr_monitor: ChaptarrMonitorOption;
+  chaptarr_media_format: ChaptarrMediaFormat;
   updated_at?: string;
 }
 
@@ -626,6 +628,8 @@ export interface BookLookupItem {
   book_file_count: number;
   size_on_disk_bytes: number | null;
   monitored: boolean;
+  ebook_monitored?: boolean | null;
+  audiobook_monitored?: boolean | null;
 }
 
 export interface BookLookupResponse {
@@ -641,6 +645,7 @@ export interface AddBookPayload {
   quality_profile_id: number;
   metadata_profile_id: number;
   monitor: ChaptarrMonitorOption;
+  media_format?: ChaptarrMediaFormat;
   monitored: boolean;
   search_on_add: boolean;
 }
@@ -653,6 +658,8 @@ export interface AddedBookResult {
   author_name: string | null;
   year: number | null;
   monitored: boolean;
+  ebook_monitored?: boolean | null;
+  audiobook_monitored?: boolean | null;
   search_triggered: boolean;
 }
 

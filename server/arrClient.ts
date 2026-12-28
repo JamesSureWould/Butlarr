@@ -12,6 +12,7 @@ import type {
   ApiVersion,
   AppType,
   BookLookupItem,
+  ChaptarrMediaFormat,
   CommandResult,
   InstanceRecord,
   MediaItem,
@@ -158,7 +159,7 @@ export abstract class BaseArrClient {
   }
 
   protected async requestJson(
-    method: 'GET' | 'POST',
+    method: 'GET' | 'POST' | 'PUT',
     endpoint: string,
     options?: {
       params?: Record<string, string | number>;
@@ -2818,8 +2819,49 @@ export class ReadarrClient extends BaseArrClient {
     };
   }
 
+  private extractBookMonitoringState(book: Record<string, unknown>): {
+    monitored: boolean;
+    ebookMonitored: boolean | null;
+    audiobookMonitored: boolean | null;
+  } {
+    const hasEbookFlag = typeof book.ebookMonitored === 'boolean';
+    const hasAudioFlag = typeof book.audiobookMonitored === 'boolean';
+    const ebookMonitored = hasEbookFlag ? (book.ebookMonitored as boolean) : null;
+    const audiobookMonitored = hasAudioFlag ? (book.audiobookMonitored as boolean) : null;
+    const monitored =
+      hasEbookFlag || hasAudioFlag
+        ? ebookMonitored === true || audiobookMonitored === true || book.monitored === true
+        : book.monitored === true;
+    return { monitored, ebookMonitored, audiobookMonitored };
+  }
+
+  private isBookMonitoredAsRequested(
+    book: Record<string, unknown>,
+    wantMonitored: boolean,
+    wantEbook: boolean,
+    wantAudiobook: boolean,
+  ): boolean {
+    if (!wantMonitored) return true;
+    const hasEbookFlag = typeof book.ebookMonitored === 'boolean';
+    const hasAudioFlag = typeof book.audiobookMonitored === 'boolean';
+    if (hasEbookFlag || hasAudioFlag) {
+      const ebookOk = !wantEbook || !hasEbookFlag || book.ebookMonitored === true;
+      const audioOk = !wantAudiobook || !hasAudioFlag || book.audiobookMonitored === true;
+      return ebookOk && audioOk && (book.ebookMonitored === true || book.audiobookMonitored === true);
+    }
+    return book.monitored === true;
+  }
+
   private async getBookById(bookId: number): Promise<Record<string, unknown> | null> {
     const data = await this.requestJson('GET', `/book/${bookId}`);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return null;
+    }
+    return data as Record<string, unknown>;
+  }
+
+  private async getAuthorById(authorId: number): Promise<Record<string, unknown> | null> {
+    const data = await this.requestJson('GET', `/author/${authorId}`);
     if (!data || typeof data !== 'object' || Array.isArray(data)) {
       return null;
     }
@@ -2926,6 +2968,10 @@ export class ReadarrClient extends BaseArrClient {
         ? this.extractBookStats(book)
         : { hasFile: false, bookFileCount: 0, sizeOnDiskBytes: null };
 
+      const monState = inLibrary
+        ? this.extractBookMonitoringState(book)
+        : { monitored: false, ebookMonitored: null, audiobookMonitored: null };
+
       results.push({
         foreign_book_id: foreignBookId,
         foreign_edition_id: foreignEditionId,
@@ -2947,7 +2993,9 @@ export class ReadarrClient extends BaseArrClient {
         has_file: stats.hasFile,
         book_file_count: stats.bookFileCount,
         size_on_disk_bytes: stats.sizeOnDiskBytes,
-        monitored: inLibrary && book.monitored === true,
+        monitored: monState.monitored,
+        ebook_monitored: monState.ebookMonitored,
+        audiobook_monitored: monState.audiobookMonitored,
       });
 
       if (results.length >= 30) break;
@@ -2991,9 +3039,10 @@ export class ReadarrClient extends BaseArrClient {
         item.book_file_count = stats.bookFileCount;
         item.size_on_disk_bytes = stats.sizeOnDiskBytes;
 
-        if (typeof fullBook.monitored === 'boolean') {
-          item.monitored = fullBook.monitored;
-        }
+        const monState = this.extractBookMonitoringState(fullBook);
+        item.monitored = monState.monitored;
+        item.ebook_monitored = monState.ebookMonitored;
+        item.audiobook_monitored = monState.audiobookMonitored;
         const authorInfo = this.extractBookAuthorInfo(fullBook);
         if (authorInfo.libraryAuthorId !== null) {
           item.library_author_id = authorInfo.libraryAuthorId;
@@ -3063,6 +3112,14 @@ export class ReadarrClient extends BaseArrClient {
         ? lookedUp.title.trim()
         : `Book #${foreignBookId}`;
 
+    const format: ChaptarrMediaFormat = input.media_format ?? 'both';
+    const wantEbook = input.monitored && (format === 'both' || format === 'ebook');
+    const wantAudiobook = input.monitored && (format === 'both' || format === 'audiobook');
+    const isChaptarrDualMedia =
+      this.appType === 'chaptarr' ||
+      'ebookMonitored' in lookedUp ||
+      'audiobookMonitored' in lookedUp;
+
     const rawEditions = Array.isArray(lookedUp.editions)
       ? lookedUp.editions.filter(
           (e): e is Record<string, unknown> =>
@@ -3070,29 +3127,46 @@ export class ReadarrClient extends BaseArrClient {
         )
       : [];
     const hasMonitoredEdition = rawEditions.some((ed) => ed.monitored === true);
+    let preferredEditionIdx = 0;
+    if (!hasMonitoredEdition && rawEditions.length > 1) {
+      if (wantAudiobook && !wantEbook) {
+        const audioIdx = rawEditions.findIndex((ed) => detectChaptarrFormat(ed) === 'audiobook');
+        if (audioIdx >= 0) preferredEditionIdx = audioIdx;
+      } else if (wantEbook && !wantAudiobook) {
+        const ebookIdx = rawEditions.findIndex((ed) => detectChaptarrFormat(ed) === 'ebook');
+        if (ebookIdx >= 0) preferredEditionIdx = ebookIdx;
+      }
+    }
     const editions = rawEditions.map((ed, idx) => ({
       ...ed,
-      monitored: hasMonitoredEdition ? ed.monitored === true : idx === 0,
+      monitored: hasMonitoredEdition ? ed.monitored === true : idx === preferredEditionIdx,
     }));
 
     const existingAuthorObj =
       lookedUp.author && typeof lookedUp.author === 'object' && !Array.isArray(lookedUp.author)
         ? ({ ...(lookedUp.author as Record<string, unknown>) } as Record<string, unknown>)
         : {};
+    const authorAlreadyInLibrary =
+      typeof existingAuthorObj.id === 'number' && existingAuthorObj.id > 0;
 
     const authorMonitorMode =
       input.monitor === 'specificBook' ? 'none' : input.monitor;
     const authorMonitored =
-      input.monitor === 'specificBook'
-        ? input.monitored
-        : input.monitor !== 'none' || input.monitored;
+      input.monitored || (authorAlreadyInLibrary && existingAuthorObj.monitored === true);
+    const rootFolderClean = input.root_folder_path.trim();
 
     const authorPayload: Record<string, unknown> = {
       ...existingAuthorObj,
       qualityProfileId: input.quality_profile_id,
       metadataProfileId: input.metadata_profile_id,
-      rootFolderPath: input.root_folder_path.trim(),
+      rootFolderPath: rootFolderClean,
       monitored: authorMonitored,
+      monitorNewItems:
+        typeof existingAuthorObj.monitorNewItems === 'string' && authorAlreadyInLibrary
+          ? existingAuthorObj.monitorNewItems
+          : input.monitor === 'all' || input.monitor === 'future'
+            ? 'all'
+            : 'none',
       addOptions: {
         monitor: authorMonitorMode,
         booksToMonitor: input.monitored ? [foreignBookId] : [],
@@ -3100,6 +3174,41 @@ export class ReadarrClient extends BaseArrClient {
         searchForMissingBooks: false,
       },
     };
+
+    if (isChaptarrDualMedia) {
+      if ('ebookMonitored' in existingAuthorObj) {
+        authorPayload.ebookMonitored =
+          wantEbook || (authorAlreadyInLibrary && existingAuthorObj.ebookMonitored === true);
+      }
+      if ('audiobookMonitored' in existingAuthorObj) {
+        authorPayload.audiobookMonitored =
+          wantAudiobook || (authorAlreadyInLibrary && existingAuthorObj.audiobookMonitored === true);
+      }
+      if (
+        'ebookQualityProfileId' in existingAuthorObj &&
+        (!authorAlreadyInLibrary || !existingAuthorObj.ebookQualityProfileId)
+      ) {
+        authorPayload.ebookQualityProfileId = input.quality_profile_id;
+      }
+      if (
+        'audiobookQualityProfileId' in existingAuthorObj &&
+        (!authorAlreadyInLibrary || !existingAuthorObj.audiobookQualityProfileId)
+      ) {
+        authorPayload.audiobookQualityProfileId = input.quality_profile_id;
+      }
+      if (
+        'ebookRootFolderPath' in existingAuthorObj &&
+        (!authorAlreadyInLibrary || !existingAuthorObj.ebookRootFolderPath)
+      ) {
+        authorPayload.ebookRootFolderPath = rootFolderClean;
+      }
+      if (
+        'audiobookRootFolderPath' in existingAuthorObj &&
+        (!authorAlreadyInLibrary || !existingAuthorObj.audiobookRootFolderPath)
+      ) {
+        authorPayload.audiobookRootFolderPath = rootFolderClean;
+      }
+    }
 
     const payload: Record<string, unknown> = {
       ...lookedUp,
@@ -3114,7 +3223,12 @@ export class ReadarrClient extends BaseArrClient {
       },
     };
 
-    // Strip any zero/stale ID fields so Chaptarr treats this as a fresh create
+    if (isChaptarrDualMedia) {
+      payload.ebookMonitored = wantEbook;
+      payload.audiobookMonitored = wantAudiobook;
+    }
+
+    // Strip any zero/stale ID fields so Chaptarr/Readarr treats this as a fresh create
     delete payload.id;
 
     const createdRaw = await this.requestJson('POST', '/book', { body: payload });
@@ -3126,10 +3240,179 @@ export class ReadarrClient extends BaseArrClient {
       );
     }
 
-    const created = createdRaw as Record<string, unknown>;
+    let created = createdRaw as Record<string, unknown>;
     const createdId = typeof created.id === 'number' ? created.id : 0;
+    let repairedMonitoring = false;
+    let searchTriggered = input.search_on_add;
+
+    // Post-add monitoring verification & enforcement:
+    // Chaptarr (dual ebook/audiobook monitoring) and Readarr (when author already exists
+    // or monitor='none') can create the book with monitored/ebookMonitored/audiobookMonitored
+    // reset to false. Enforce the requested monitoring state explicitly so the book is tracked.
+    if (input.monitored && createdId > 0) {
+      let liveBook = created;
+      if (!this.isBookMonitoredAsRequested(liveBook, true, wantEbook, wantAudiobook)) {
+        try {
+          const fetched = await this.getBookById(createdId);
+          if (fetched) liveBook = fetched;
+        } catch {
+          // Proceed with the response returned by POST /book
+        }
+      }
+
+      const needsBookMonitorFix = !this.isBookMonitoredAsRequested(
+        liveBook,
+        true,
+        wantEbook,
+        wantAudiobook,
+      );
+
+      if (needsBookMonitorFix) {
+        const hasDualOnLive =
+          isChaptarrDualMedia ||
+          typeof liveBook.ebookMonitored === 'boolean' ||
+          typeof liveBook.audiobookMonitored === 'boolean';
+
+        // Step 1: PUT /book/{id} with the full resource and updated monitoring flags
+        const liveEditions = Array.isArray(liveBook.editions)
+          ? liveBook.editions.filter(
+              (e): e is Record<string, unknown> =>
+                Boolean(e) && typeof e === 'object' && !Array.isArray(e),
+            )
+          : [];
+        const liveHasMonEdition = liveEditions.some((ed) => ed.monitored === true);
+        const patchedBookBody: Record<string, unknown> = {
+          ...liveBook,
+          id: createdId,
+          monitored: true,
+          ...(liveEditions.length > 0 && !liveHasMonEdition
+            ? {
+                editions: liveEditions.map((ed, idx) => ({
+                  ...ed,
+                  monitored: idx === 0,
+                })),
+              }
+            : {}),
+          ...(hasDualOnLive
+            ? {
+                ebookMonitored: wantEbook,
+                audiobookMonitored: wantAudiobook,
+              }
+            : {}),
+        };
+
+        try {
+          const updatedRaw = await this.requestJson('PUT', `/book/${createdId}`, {
+            body: patchedBookBody,
+          });
+          if (updatedRaw && typeof updatedRaw === 'object' && !Array.isArray(updatedRaw)) {
+            created = updatedRaw as Record<string, unknown>;
+            repairedMonitoring = true;
+          }
+        } catch (err) {
+          this.logger?.warning(
+            'search',
+            `Post-add PUT /book/${createdId} failed for "${title}": ${err instanceof Error ? err.message : String(err)}`,
+            this.instanceId,
+          );
+        }
+
+        // Step 2: If still not monitored as requested, call PUT /book/monitor
+        if (!this.isBookMonitoredAsRequested(created, true, wantEbook, wantAudiobook)) {
+          const monitorBodies: Record<string, unknown>[] = hasDualOnLive
+            ? [
+                {
+                  bookIds: [createdId],
+                  monitored: true,
+                  ebookMonitored: wantEbook,
+                  audiobookMonitored: wantAudiobook,
+                },
+                { bookIds: [createdId], monitored: true },
+              ]
+            : [{ bookIds: [createdId], monitored: true }];
+
+          for (const monBody of monitorBodies) {
+            try {
+              await this.requestJson('PUT', '/book/monitor', { body: monBody });
+              repairedMonitoring = true;
+              const refreshed = await this.getBookById(createdId).catch(() => null);
+              if (refreshed) {
+                created = refreshed;
+              }
+              if (this.isBookMonitoredAsRequested(created, true, wantEbook, wantAudiobook)) {
+                break;
+              }
+            } catch {
+              // Try next fallback payload shape
+            }
+          }
+        }
+
+        if (repairedMonitoring) {
+          const finalState = this.extractBookMonitoringState(created);
+          this.logger?.info(
+            'search',
+            `Enforced monitoring on added book "${title}" (#${createdId}): monitored=${finalState.monitored}${
+              finalState.ebookMonitored !== null ? `, ebook=${finalState.ebookMonitored}` : ''
+            }${
+              finalState.audiobookMonitored !== null
+                ? `, audiobook=${finalState.audiobookMonitored}`
+                : ''
+            }`,
+            this.instanceId,
+          );
+        }
+      }
+
+      // Ensure parent author is monitored when adding a monitored book
+      // (Chaptarr skips searches/downloads for books under an unmonitored author).
+      const createdAuthorInfo = this.extractBookAuthorInfo(created);
+      const createdAuthorObj =
+        created.author && typeof created.author === 'object' && !Array.isArray(created.author)
+          ? (created.author as Record<string, unknown>)
+          : null;
+      if (
+        createdAuthorInfo.libraryAuthorId !== null &&
+        createdAuthorObj?.monitored === false
+      ) {
+        try {
+          const liveAuthor = await this.getAuthorById(createdAuthorInfo.libraryAuthorId);
+          if (liveAuthor && liveAuthor.monitored === false) {
+            const authorUpdate: Record<string, unknown> = {
+              ...liveAuthor,
+              monitored: true,
+            };
+            // Remove addOptions/monitoringOptions so PUT /author never bulk-monitors other books
+            delete authorUpdate.addOptions;
+            delete authorUpdate.monitoringOptions;
+            await this.requestJson('PUT', `/author/${createdAuthorInfo.libraryAuthorId}`, {
+              body: authorUpdate,
+            });
+          }
+        } catch {
+          // Non-fatal: book itself is already added and monitored
+        }
+      }
+
+      // If monitoring had to be enforced post-add and search_on_add was requested,
+      // trigger BookSearch now that the book is confirmed monitored.
+      if (repairedMonitoring && input.search_on_add) {
+        try {
+          await this.triggerBookSearchById(createdId);
+          searchTriggered = true;
+        } catch (err) {
+          this.logger?.warning(
+            'search',
+            `Post-monitor BookSearch failed for "${title}" (#${createdId}): ${err instanceof Error ? err.message : String(err)}`,
+            this.instanceId,
+          );
+        }
+      }
+    }
+
     const authorInfo = this.extractBookAuthorInfo(created);
     const fallbackAuthor = this.extractBookAuthorInfo(lookedUp);
+    const finalMonState = this.extractBookMonitoringState(created);
 
     let createdYear: number | null = null;
     const rel =
@@ -3156,8 +3439,10 @@ export class ReadarrClient extends BaseArrClient {
           : title,
       author_name: authorInfo.authorName ?? fallbackAuthor.authorName,
       year: createdYear,
-      monitored: created.monitored === true,
-      search_triggered: input.search_on_add,
+      monitored: finalMonState.monitored,
+      ebook_monitored: finalMonState.ebookMonitored,
+      audiobook_monitored: finalMonState.audiobookMonitored,
+      search_triggered: searchTriggered,
     };
   }
 }
