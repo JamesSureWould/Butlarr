@@ -1,11 +1,16 @@
 import type {
+  AddedMovieResult,
+  AddMoviePayload,
   AppSettings,
   DashboardData,
   Instance,
   InstanceActivityResponse,
+  InstanceAddDefaults,
+  InstanceAddOptionsResponse,
   InstanceFormPayload,
   LogEntry,
   LogLevel,
+  MovieLookupResponse,
   PassType,
   RunInstanceResponse,
   ScheduleRule,
@@ -13,6 +18,7 @@ import type {
   SchedulesResponse,
   SearchHistoryEntry,
   TestConnectionResponse,
+  TriggerMovieSearchResponse,
 } from './types';
 
 async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
@@ -185,4 +191,36 @@ export const api = {
     apiRequest<{ deleted: boolean; id: number }>(`/api/schedules/${id}`, {
       method: 'DELETE',
     }),
+
+  getInstanceAddOptions: (instanceId: number) =>
+    apiRequest<InstanceAddOptionsResponse>(`/api/instances/${instanceId}/add-options`),
+
+  saveInstanceAddDefaults: (instanceId: number, defaults: InstanceAddDefaults) =>
+    apiRequest<{ defaults: InstanceAddDefaults }>(
+      `/api/instances/${instanceId}/add-defaults`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(defaults),
+      },
+    ),
+
+  lookupMovies: (instanceId: number, query: string) =>
+    apiRequest<MovieLookupResponse>(
+      `/api/instances/${instanceId}/lookup/movies?q=${encodeURIComponent(query)}`,
+    ),
+
+  addMovie: (instanceId: number, payload: AddMoviePayload) =>
+    apiRequest<{ movie: AddedMovieResult }>(`/api/instances/${instanceId}/movies`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  triggerLibraryMovieSearch: (instanceId: number, movieId: number, title?: string) =>
+    apiRequest<TriggerMovieSearchResponse>(
+      `/api/instances/${instanceId}/movies/${movieId}/search`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ title }),
+      },
+    ),
 };

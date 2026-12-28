@@ -3,13 +3,18 @@ import { maskApiKey } from './security.ts';
 import type {
   ActivityQueueItem,
   ActivityTaskItem,
+  AddedMovieResult,
+  AddMovieRequestInput,
   ApiVersion,
   AppType,
   CommandResult,
   InstanceRecord,
   MediaItem,
   MediaType,
+  MovieLookupItem,
+  QualityProfileOption,
   QueueStatus,
+  RootFolderOption,
   SearchTarget,
   SelectionStrategy,
   SonarrSearchMode,
@@ -856,6 +861,305 @@ export class RadarrClient extends BaseArrClient {
       );
     }
     return this.postCommand({ name: 'MoviesSearch', movieIds: [item.rawId] });
+  }
+
+  async triggerMovieSearchById(movieId: number): Promise<CommandResult> {
+    if (!Number.isSafeInteger(movieId) || movieId <= 0) {
+      throw new ArrApiError('Invalid Radarr movie ID for MoviesSearch', 400, '/command');
+    }
+    return this.postCommand({ name: 'MoviesSearch', movieIds: [movieId] });
+  }
+
+  async getRootFolders(): Promise<RootFolderOption[]> {
+    const data = await this.requestJson('GET', '/rootfolder');
+    if (!Array.isArray(data)) {
+      throw new ArrApiError(
+        `Expected root folder list from ${this.appType} /rootfolder`,
+        null,
+        '/rootfolder',
+      );
+    }
+    const folders: RootFolderOption[] = [];
+    for (const raw of data) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const obj = raw as Record<string, unknown>;
+      const id = typeof obj.id === 'number' ? obj.id : folders.length + 1;
+      const folderPath = typeof obj.path === 'string' ? obj.path.trim() : '';
+      if (!folderPath) continue;
+      folders.push({
+        id,
+        path: folderPath,
+        free_space_bytes:
+          typeof obj.freeSpace === 'number' && Number.isFinite(obj.freeSpace)
+            ? obj.freeSpace
+            : null,
+        accessible: obj.accessible !== false,
+      });
+    }
+    return folders;
+  }
+
+  async getQualityProfileOptions(): Promise<QualityProfileOption[]> {
+    const data = await this.requestJson('GET', '/qualityprofile');
+    if (!Array.isArray(data)) {
+      throw new ArrApiError(
+        `Expected profile list from ${this.appType} /qualityprofile`,
+        null,
+        '/qualityprofile',
+      );
+    }
+    const profiles: QualityProfileOption[] = [];
+    for (const raw of data) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const obj = raw as Record<string, unknown>;
+      if (typeof obj.id !== 'number') continue;
+      const name =
+        typeof obj.name === 'string' && obj.name.trim()
+          ? obj.name.trim()
+          : `Profile #${obj.id}`;
+      profiles.push({ id: obj.id, name });
+    }
+    return profiles;
+  }
+
+  private sanitizeHttpUrl(raw: unknown): string | null {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return null;
+      }
+      return parsed.toString();
+    } catch {
+      return null;
+    }
+  }
+
+  private extractPosterUrl(movie: Record<string, unknown>): string | null {
+    const direct = this.sanitizeHttpUrl(movie.remotePoster);
+    if (direct) return direct;
+    if (Array.isArray(movie.images)) {
+      for (const rawImg of movie.images) {
+        if (!rawImg || typeof rawImg !== 'object' || Array.isArray(rawImg)) continue;
+        const img = rawImg as Record<string, unknown>;
+        const coverType =
+          typeof img.coverType === 'string' ? img.coverType.toLowerCase() : '';
+        if (coverType === 'poster') {
+          const remote = this.sanitizeHttpUrl(img.remoteUrl);
+          if (remote) return remote;
+        }
+      }
+    }
+    return null;
+  }
+
+  private extractRating(movie: Record<string, unknown>): number | null {
+    const ratings = movie.ratings;
+    if (!ratings || typeof ratings !== 'object' || Array.isArray(ratings)) return null;
+    const r = ratings as Record<string, unknown>;
+    const candidates: unknown[] = [
+      r.imdb && typeof r.imdb === 'object' ? (r.imdb as Record<string, unknown>).value : null,
+      r.tmdb && typeof r.tmdb === 'object' ? (r.tmdb as Record<string, unknown>).value : null,
+      r.value,
+    ];
+    for (const val of candidates) {
+      if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+        return Math.round(val * 10) / 10;
+      }
+    }
+    return null;
+  }
+
+  async lookupMovies(term: string): Promise<MovieLookupItem[]> {
+    const trimmed = term.trim();
+    if (!trimmed) return [];
+
+    const data = await this.requestJson('GET', '/movie/lookup', {
+      params: { term: trimmed },
+    });
+    if (!Array.isArray(data)) {
+      throw new ArrApiError(
+        `Expected movie lookup array from ${this.appType} /movie/lookup`,
+        null,
+        '/movie/lookup',
+      );
+    }
+
+    const results: MovieLookupItem[] = [];
+    const seenTmdb = new Set<number>();
+
+    for (const raw of data) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const movie = raw as Record<string, unknown>;
+      const tmdbId = movie.tmdbId;
+      if (typeof tmdbId !== 'number' || !Number.isSafeInteger(tmdbId) || tmdbId <= 0) {
+        continue;
+      }
+      if (seenTmdb.has(tmdbId)) continue;
+      seenTmdb.add(tmdbId);
+
+      const title =
+        typeof movie.title === 'string' && movie.title.trim()
+          ? movie.title.trim()
+          : `TMDB #${tmdbId}`;
+      const originalTitle =
+        typeof movie.originalTitle === 'string' &&
+        movie.originalTitle.trim() &&
+        movie.originalTitle.trim().toLowerCase() !== title.toLowerCase()
+          ? movie.originalTitle.trim()
+          : null;
+      const year =
+        typeof movie.year === 'number' && movie.year >= 1880 && movie.year <= 2200
+          ? movie.year
+          : null;
+      const overview =
+        typeof movie.overview === 'string' && movie.overview.trim()
+          ? movie.overview.trim()
+          : null;
+      const runtime =
+        typeof movie.runtime === 'number' && Number.isFinite(movie.runtime) && movie.runtime > 0
+          ? Math.round(movie.runtime)
+          : null;
+      const studio =
+        typeof movie.studio === 'string' && movie.studio.trim() ? movie.studio.trim() : null;
+      const genres = Array.isArray(movie.genres)
+        ? movie.genres
+            .filter((g): g is string => typeof g === 'string' && g.trim().length > 0)
+            .map((g) => g.trim())
+            .slice(0, 4)
+        : [];
+      const status =
+        typeof movie.status === 'string' && movie.status.trim() ? movie.status.trim() : null;
+      const imdbId =
+        typeof movie.imdbId === 'string' && movie.imdbId.trim() ? movie.imdbId.trim() : null;
+
+      const libraryId =
+        typeof movie.id === 'number' && Number.isSafeInteger(movie.id) && movie.id > 0
+          ? movie.id
+          : null;
+      const inLibrary = libraryId !== null;
+      const qualityProfileId =
+        typeof movie.qualityProfileId === 'number' && movie.qualityProfileId > 0
+          ? movie.qualityProfileId
+          : null;
+      const moviePath =
+        typeof movie.path === 'string' && movie.path.trim() ? movie.path.trim() : null;
+
+      results.push({
+        tmdb_id: tmdbId,
+        imdb_id: imdbId,
+        title,
+        original_title: originalTitle,
+        year,
+        overview,
+        runtime_minutes: runtime,
+        studio,
+        genres,
+        status,
+        rating: this.extractRating(movie),
+        poster_url: this.extractPosterUrl(movie),
+        in_library: inLibrary,
+        library_movie_id: libraryId,
+        has_file: inLibrary && movie.hasFile === true,
+        monitored: inLibrary && movie.monitored === true,
+        quality_profile_id: qualityProfileId,
+        path: moviePath,
+      });
+
+      if (results.length >= 30) break;
+    }
+
+    return results;
+  }
+
+  async addMovie(input: AddMovieRequestInput): Promise<AddedMovieResult> {
+    if (!Number.isSafeInteger(input.tmdb_id) || input.tmdb_id <= 0) {
+      throw new ArrApiError('A valid numeric TMDB ID is required.', 400, '/movie');
+    }
+
+    // Look up canonical metadata from Radarr so we never trust arbitrary client payloads
+    const lookupRaw = await this.requestJson('GET', '/movie/lookup/tmdb', {
+      params: { tmdbId: input.tmdb_id },
+    });
+    if (!lookupRaw || typeof lookupRaw !== 'object' || Array.isArray(lookupRaw)) {
+      throw new ArrApiError(
+        `Could not find movie TMDB #${input.tmdb_id} via Radarr lookup.`,
+        404,
+        '/movie/lookup/tmdb',
+      );
+    }
+
+    const lookedUp = lookupRaw as Record<string, unknown>;
+    if (typeof lookedUp.id === 'number' && lookedUp.id > 0) {
+      throw new ArrApiError(
+        `"${String(lookedUp.title ?? `TMDB #${input.tmdb_id}`)}" is already in your Radarr library.`,
+        409,
+        '/movie',
+      );
+    }
+
+    const title =
+      typeof lookedUp.title === 'string' && lookedUp.title.trim()
+        ? lookedUp.title.trim()
+        : `TMDB #${input.tmdb_id}`;
+
+    const payload: Record<string, unknown> = {
+      title,
+      tmdbId: input.tmdb_id,
+      qualityProfileId: input.quality_profile_id,
+      rootFolderPath: input.root_folder_path.trim(),
+      monitored: input.monitored,
+      minimumAvailability: input.minimum_availability,
+      addOptions: {
+        searchForMovie: input.search_on_add,
+      },
+    };
+
+    if (typeof lookedUp.titleSlug === 'string' && lookedUp.titleSlug.trim()) {
+      payload.titleSlug = lookedUp.titleSlug.trim();
+    }
+    if (typeof lookedUp.year === 'number' && lookedUp.year > 0) {
+      payload.year = lookedUp.year;
+    }
+    if (typeof lookedUp.imdbId === 'string' && lookedUp.imdbId.trim()) {
+      payload.imdbId = lookedUp.imdbId.trim();
+    }
+    if (Array.isArray(lookedUp.images)) {
+      payload.images = lookedUp.images;
+    }
+
+    const createdRaw = await this.requestJson('POST', '/movie', { body: payload });
+    if (!createdRaw || typeof createdRaw !== 'object' || Array.isArray(createdRaw)) {
+      throw new ArrApiError(
+        `Unexpected response from ${this.appType} when adding "${title}"`,
+        null,
+        '/movie',
+      );
+    }
+
+    const created = createdRaw as Record<string, unknown>;
+    const createdId = typeof created.id === 'number' ? created.id : 0;
+    const createdYear =
+      typeof created.year === 'number' && created.year >= 1880 && created.year <= 2200
+        ? created.year
+        : typeof lookedUp.year === 'number'
+          ? lookedUp.year
+          : null;
+
+    return {
+      library_movie_id: createdId,
+      tmdb_id: input.tmdb_id,
+      title:
+        typeof created.title === 'string' && created.title.trim()
+          ? created.title.trim()
+          : title,
+      year: createdYear,
+      monitored: created.monitored === true,
+      has_file: created.hasFile === true,
+      search_triggered: input.search_on_add,
+    };
   }
 }
 

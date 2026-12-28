@@ -357,3 +357,82 @@ export interface InstanceActivityResponse {
   active_tasks: ActivityTaskItem[];
   fetched_at: string;
 }
+
+export type RadarrMinimumAvailability = 'announced' | 'inCinemas' | 'released';
+
+export const RADARR_MINIMUM_AVAILABILITIES: readonly RadarrMinimumAvailability[] = [
+  'announced',
+  'inCinemas',
+  'released',
+];
+
+export interface RootFolderOption {
+  id: number;
+  path: string;
+  free_space_bytes: number | null;
+  accessible: boolean;
+}
+
+export interface QualityProfileOption {
+  id: number;
+  name: string;
+}
+
+export interface InstanceAddDefaults {
+  instance_id: number;
+  root_folder_path: string;
+  quality_profile_id: number;
+  minimum_availability: RadarrMinimumAvailability;
+  monitored: boolean;
+  search_on_add: boolean;
+  updated_at: string;
+}
+
+export interface InstanceAddDefaultsInput {
+  root_folder_path: string;
+  quality_profile_id: number;
+  minimum_availability?: RadarrMinimumAvailability;
+  monitored?: boolean;
+  search_on_add?: boolean;
+}
+
+export interface MovieLookupItem {
+  tmdb_id: number;
+  imdb_id: string | null;
+  title: string;
+  original_title: string | null;
+  year: number | null;
+  overview: string | null;
+  runtime_minutes: number | null;
+  studio: string | null;
+  genres: string[];
+  status: string | null;
+  rating: number | null;
+  poster_url: string | null;
+  in_library: boolean;
+  library_movie_id: number | null;
+  has_file: boolean;
+  monitored: boolean;
+  quality_profile_id: number | null;
+  path: string | null;
+}
+
+export interface AddMovieRequestInput {
+  tmdb_id: number;
+  root_folder_path: string;
+  quality_profile_id: number;
+  minimum_availability: RadarrMinimumAvailability;
+  monitored: boolean;
+  search_on_add: boolean;
+}
+
+export interface AddedMovieResult {
+  library_movie_id: number;
+  tmdb_id: number;
+  title: string;
+  year: number | null;
+  monitored: boolean;
+  has_file: boolean;
+  search_triggered: boolean;
+}
+

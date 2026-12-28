@@ -10,6 +10,8 @@ import {
   type AppSettings,
   type AppType,
   type DashboardTimerStyle,
+  type InstanceAddDefaults,
+  type InstanceAddDefaultsInput,
   type InstanceCreateInput,
   type InstanceRecord,
   type InstanceUpdateInput,
@@ -17,6 +19,7 @@ import {
   type LogLevel,
   type MediaType,
   type PassType,
+  type RadarrMinimumAvailability,
   type ScheduleAction,
   type ScheduleRule,
   type ScheduleRuleCreateInput,
@@ -100,6 +103,17 @@ interface RawLogRow {
   instance_name: string | null;
   message: string;
   created_at: string;
+}
+
+interface RawAddDefaultsRow {
+  instance_id: number;
+  root_folder_path: string;
+  quality_profile_id: number;
+  minimum_availability: RadarrMinimumAvailability;
+  monitored: number;
+  search_on_add: number;
+  extra_json: string | null;
+  updated_at: string;
 }
 
 interface RawScheduleRow {
@@ -235,6 +249,17 @@ CREATE TABLE IF NOT EXISTS schedule_rules (
 
 CREATE INDEX IF NOT EXISTS idx_schedule_rules_instance
   ON schedule_rules (instance_id, enabled);
+
+CREATE TABLE IF NOT EXISTS instance_add_defaults (
+  instance_id           INTEGER PRIMARY KEY REFERENCES instances(id) ON DELETE CASCADE,
+  root_folder_path      TEXT NOT NULL,
+  quality_profile_id    INTEGER NOT NULL,
+  minimum_availability  TEXT NOT NULL DEFAULT 'released' CHECK (minimum_availability IN ('announced', 'inCinemas', 'released')),
+  monitored             INTEGER NOT NULL DEFAULT 1,
+  search_on_add         INTEGER NOT NULL DEFAULT 1,
+  extra_json            TEXT,
+  updated_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
 `;
 
 function resolveApiVersion(appType: AppType, requested?: ApiVersion): ApiVersion {
@@ -1593,5 +1618,77 @@ export class DatabaseStore {
   deleteScheduleRule(id: number): boolean {
     const res = this.db.prepare('DELETE FROM schedule_rules WHERE id = ?').run(id);
     return res.changes > 0;
+  }
+
+  getInstanceAddDefaults(instanceId: number): InstanceAddDefaults | null {
+    const row = this.db
+      .prepare('SELECT * FROM instance_add_defaults WHERE instance_id = ?')
+      .get(instanceId) as RawAddDefaultsRow | undefined;
+    if (!row) return null;
+    return {
+      instance_id: row.instance_id,
+      root_folder_path: row.root_folder_path,
+      quality_profile_id: row.quality_profile_id,
+      minimum_availability:
+        row.minimum_availability === 'announced' ||
+        row.minimum_availability === 'inCinemas' ||
+        row.minimum_availability === 'released'
+          ? row.minimum_availability
+          : 'released',
+      monitored: Boolean(row.monitored),
+      search_on_add: Boolean(row.search_on_add),
+      updated_at: row.updated_at,
+    };
+  }
+
+  upsertInstanceAddDefaults(
+    instanceId: number,
+    input: InstanceAddDefaultsInput,
+  ): InstanceAddDefaults {
+    const inst = this.getInstance(instanceId);
+    if (!inst) {
+      throw new Error('Instance not found.');
+    }
+
+    const cleanFolder = input.root_folder_path.trim();
+    if (!cleanFolder) {
+      throw new Error('Root folder path is required.');
+    }
+    const profileId = Math.floor(input.quality_profile_id);
+    if (!Number.isSafeInteger(profileId) || profileId <= 0) {
+      throw new Error('A valid quality profile ID is required.');
+    }
+
+    const availability: RadarrMinimumAvailability =
+      input.minimum_availability === 'announced' ||
+      input.minimum_availability === 'inCinemas' ||
+      input.minimum_availability === 'released'
+        ? input.minimum_availability
+        : 'released';
+    const monitored = input.monitored === false ? 0 : 1;
+    const searchOnAdd = input.search_on_add === false ? 0 : 1;
+    const now = utcNowIso();
+
+    this.db
+      .prepare(
+        `INSERT INTO instance_add_defaults (
+          instance_id, root_folder_path, quality_profile_id,
+          minimum_availability, monitored, search_on_add, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(instance_id) DO UPDATE SET
+          root_folder_path = excluded.root_folder_path,
+          quality_profile_id = excluded.quality_profile_id,
+          minimum_availability = excluded.minimum_availability,
+          monitored = excluded.monitored,
+          search_on_add = excluded.search_on_add,
+          updated_at = excluded.updated_at`,
+      )
+      .run(instanceId, cleanFolder, profileId, availability, monitored, searchOnAdd, now);
+
+    const saved = this.getInstanceAddDefaults(instanceId);
+    if (!saved) {
+      throw new Error('Failed to load saved add defaults.');
+    }
+    return saved;
   }
 }

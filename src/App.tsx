@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   LayoutDashboard,
+  Search,
   Server,
   CalendarClock,
   History,
@@ -11,13 +12,14 @@ import {
 } from 'lucide-react';
 import { api } from './api';
 import { DashboardView } from './components/DashboardView';
+import { SearchView } from './components/SearchView';
 import { InstancesView } from './components/InstancesView';
 import { ScheduleView } from './components/ScheduleView';
 import { HistoryLogsView } from './components/HistoryLogsView';
 import { SettingsView } from './components/SettingsView';
 import type { DashboardData, Instance } from './types';
 
-type TabId = 'dashboard' | 'instances' | 'schedule' | 'history' | 'settings';
+type TabId = 'dashboard' | 'search' | 'instances' | 'schedule' | 'history' | 'settings';
 
 const NAV_ITEMS: { id: TabId; label: string; subtitle: string; icon: typeof LayoutDashboard }[] = [
   {
@@ -25,6 +27,12 @@ const NAV_ITEMS: { id: TabId; label: string; subtitle: string; icon: typeof Layo
     label: 'Dashboard',
     subtitle: 'Active schedules, queue backpressure gates, hourly caps, and manual triggers.',
     icon: LayoutDashboard,
+  },
+  {
+    id: 'search',
+    label: 'Search',
+    subtitle: 'Look up movies via Radarr, quick-add with saved defaults, or trigger searches for library titles.',
+    icon: Search,
   },
   {
     id: 'instances',
@@ -239,6 +247,14 @@ export default function App() {
               onUpdateData={setDashboardData}
               onNavigateToAdd={handleNavigateToAdd}
               onEditInstance={handleEditInstance}
+            />
+          )}
+
+          {activeTab === 'search' && (
+            <SearchView
+              instances={instances}
+              onNavigateToAdd={handleNavigateToAdd}
+              onChanged={loadDashboard}
             />
           )}
 

@@ -2,7 +2,7 @@ import 'dotenv/config';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type Request, type Response } from 'express';
-import { ArrClientError, createArrClient } from './server/arrClient.ts';
+import { ArrApiError, ArrClientError, RadarrClient, createArrClient } from './server/arrClient.ts';
 import { DatabaseStore } from './server/db.ts';
 import { HuntingEngine } from './server/hunter.ts';
 import { AppLogger } from './server/logger.ts';
@@ -14,6 +14,7 @@ import {
   APP_TYPES,
   DEFAULT_API_VERSION_BY_APP,
   DEFAULT_SEARCH_TARGET_BY_APP,
+  RADARR_MINIMUM_AVAILABILITIES,
   type ApiVersion,
   type AppType,
   type DashboardTimerStyle,
@@ -23,6 +24,7 @@ import {
   type LogLevel,
   type PassType,
   type PublicInstance,
+  type RadarrMinimumAvailability,
   type ScheduleAction,
   type ScheduleRule,
   type ScheduleRuleCreateInput,
@@ -121,6 +123,13 @@ function isSonarrMode(val: unknown): val is SonarrSearchMode {
 
 function isWhisparrMode(val: unknown): val is WhisparrMode {
   return val === 'v2' || val === 'v3';
+}
+
+function isRadarrAvailability(val: unknown): val is RadarrMinimumAvailability {
+  return (
+    typeof val === 'string' &&
+    (RADARR_MINIMUM_AVAILABILITIES as readonly string[]).includes(val)
+  );
 }
 
 function isSearchTargetForApp(appType: AppType, val: unknown): val is SearchTarget {
@@ -983,6 +992,369 @@ async function startServer(): Promise<void> {
     scheduler.syncAllSchedules();
     logger.info('scheduler', `Deleted weekly schedule rule "${existing.name}"`, existing.instance_id);
     res.json({ deleted: true, id });
+  });
+
+  // Search & Quick-Add (Radarr Proof of Concept)
+  app.get('/api/instances/:id/add-options', async (req: Request, res: Response) => {
+    const id = parseIdParam(String(req.params.id));
+    if (id === null) {
+      res.status(400).json({ error: 'Invalid instance ID.' });
+      return;
+    }
+
+    const inst = store.getInstance(id);
+    if (!inst) {
+      res.status(404).json({ error: 'Instance not found.' });
+      return;
+    }
+    if (inst.app_type !== 'radarr') {
+      res.status(400).json({
+        error: 'Quick-add options are currently supported for Radarr instances.',
+      });
+      return;
+    }
+
+    logger.registerSecret(inst.api_key);
+    const settings = store.getSettings();
+    const client = createArrClient(inst, settings.request_timeout_seconds, logger);
+    if (!(client instanceof RadarrClient)) {
+      res.status(400).json({ error: 'Instance is not a Radarr client.' });
+      return;
+    }
+
+    try {
+      const [rootFolders, qualityProfiles] = await Promise.all([
+        client.getRootFolders(),
+        client.getQualityProfileOptions(),
+      ]);
+
+      const saved = store.getInstanceAddDefaults(inst.id);
+      const savedFolderValid =
+        saved && rootFolders.some((f) => f.path === saved.root_folder_path);
+      const savedProfileValid =
+        saved && qualityProfiles.some((p) => p.id === saved.quality_profile_id);
+
+      const effectiveDefaults = {
+        root_folder_path: savedFolderValid
+          ? saved.root_folder_path
+          : (rootFolders[0]?.path ?? saved?.root_folder_path ?? ''),
+        quality_profile_id: savedProfileValid
+          ? saved.quality_profile_id
+          : (qualityProfiles[0]?.id ?? saved?.quality_profile_id ?? 0),
+        minimum_availability: saved?.minimum_availability ?? ('released' as const),
+        monitored: saved ? saved.monitored : true,
+        search_on_add: saved ? saved.search_on_add : true,
+      };
+
+      res.json({
+        instance_id: inst.id,
+        root_folders: rootFolders,
+        quality_profiles: qualityProfiles,
+        defaults: effectiveDefaults,
+        has_saved_defaults: Boolean(saved),
+      });
+    } catch (err) {
+      const message =
+        err instanceof ArrClientError || err instanceof Error
+          ? err.message
+          : 'Failed to load Radarr root folders and quality profiles.';
+      logger.warning(
+        'search',
+        `Failed to load add options for "${inst.name}": ${message}`,
+        inst.id,
+      );
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.put('/api/instances/:id/add-defaults', (req: Request, res: Response) => {
+    const id = parseIdParam(String(req.params.id));
+    if (id === null) {
+      res.status(400).json({ error: 'Invalid instance ID.' });
+      return;
+    }
+
+    const inst = store.getInstance(id);
+    if (!inst) {
+      res.status(404).json({ error: 'Instance not found.' });
+      return;
+    }
+    if (inst.app_type !== 'radarr') {
+      res.status(400).json({
+        error: 'Quick-add defaults are currently supported for Radarr instances.',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rootFolderPath =
+      typeof body.root_folder_path === 'string' ? body.root_folder_path.trim() : '';
+    if (!rootFolderPath || rootFolderPath.length > 512) {
+      res.status(400).json({ error: 'A valid root folder path is required.' });
+      return;
+    }
+
+    const profileId = parseOptionalNumber(body.quality_profile_id);
+    if (profileId === undefined || !Number.isSafeInteger(profileId) || profileId <= 0) {
+      res.status(400).json({ error: 'A valid quality profile is required.' });
+      return;
+    }
+
+    const availability: RadarrMinimumAvailability = isRadarrAvailability(
+      body.minimum_availability,
+    )
+      ? body.minimum_availability
+      : 'released';
+    const monitored = parseOptionalBoolean(body.monitored) ?? true;
+    const searchOnAdd = parseOptionalBoolean(body.search_on_add) ?? true;
+
+    try {
+      const saved = store.upsertInstanceAddDefaults(inst.id, {
+        root_folder_path: rootFolderPath,
+        quality_profile_id: profileId,
+        minimum_availability: availability,
+        monitored,
+        search_on_add: searchOnAdd,
+      });
+      logger.info(
+        'search',
+        `Saved quick-add defaults for "${inst.name}" (folder=${saved.root_folder_path}, profile=${saved.quality_profile_id}, search_on_add=${saved.search_on_add})`,
+        inst.id,
+      );
+      res.json({ defaults: saved });
+    } catch (err) {
+      const { status, message } = formatSqliteError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.get('/api/instances/:id/lookup/movies', async (req: Request, res: Response) => {
+    const id = parseIdParam(String(req.params.id));
+    if (id === null) {
+      res.status(400).json({ error: 'Invalid instance ID.' });
+      return;
+    }
+
+    const inst = store.getInstance(id);
+    if (!inst) {
+      res.status(404).json({ error: 'Instance not found.' });
+      return;
+    }
+    if (inst.app_type !== 'radarr') {
+      res.status(400).json({ error: 'Movie lookup requires a Radarr instance.' });
+      return;
+    }
+
+    const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (!query) {
+      res.status(400).json({ error: 'Enter a movie title, TMDB ID, or IMDb ID to search.' });
+      return;
+    }
+    if (query.length > 200) {
+      res.status(400).json({ error: 'Search query must be 200 characters or fewer.' });
+      return;
+    }
+
+    logger.registerSecret(inst.api_key);
+    const settings = store.getSettings();
+    const client = createArrClient(inst, settings.request_timeout_seconds, logger);
+    if (!(client instanceof RadarrClient)) {
+      res.status(400).json({ error: 'Instance is not a Radarr client.' });
+      return;
+    }
+
+    try {
+      const results = await client.lookupMovies(query);
+      res.json({
+        instance_id: inst.id,
+        query,
+        results,
+      });
+    } catch (err) {
+      const message =
+        err instanceof ArrClientError || err instanceof Error
+          ? err.message
+          : 'Movie lookup failed on Radarr.';
+      logger.warning(
+        'search',
+        `Movie lookup "${query}" failed on "${inst.name}": ${message}`,
+        inst.id,
+      );
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.post('/api/instances/:id/movies', async (req: Request, res: Response) => {
+    const id = parseIdParam(String(req.params.id));
+    if (id === null) {
+      res.status(400).json({ error: 'Invalid instance ID.' });
+      return;
+    }
+
+    const inst = store.getInstance(id);
+    if (!inst) {
+      res.status(404).json({ error: 'Instance not found.' });
+      return;
+    }
+    if (inst.app_type !== 'radarr') {
+      res.status(400).json({ error: 'Adding movies requires a Radarr instance.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const tmdbId = parseOptionalNumber(body.tmdb_id);
+    if (tmdbId === undefined || !Number.isSafeInteger(tmdbId) || tmdbId <= 0) {
+      res.status(400).json({ error: 'A valid numeric tmdb_id is required.' });
+      return;
+    }
+
+    const rootFolderPath =
+      typeof body.root_folder_path === 'string' ? body.root_folder_path.trim() : '';
+    if (!rootFolderPath || rootFolderPath.length > 512) {
+      res.status(400).json({ error: 'A valid root_folder_path is required.' });
+      return;
+    }
+
+    const qualityProfileId = parseOptionalNumber(body.quality_profile_id);
+    if (
+      qualityProfileId === undefined ||
+      !Number.isSafeInteger(qualityProfileId) ||
+      qualityProfileId <= 0
+    ) {
+      res.status(400).json({ error: 'A valid quality_profile_id is required.' });
+      return;
+    }
+
+    const minimumAvailability: RadarrMinimumAvailability = isRadarrAvailability(
+      body.minimum_availability,
+    )
+      ? body.minimum_availability
+      : 'released';
+    const monitored = parseOptionalBoolean(body.monitored) ?? true;
+    const searchOnAdd = parseOptionalBoolean(body.search_on_add) ?? true;
+
+    logger.registerSecret(inst.api_key);
+    const settings = store.getSettings();
+    const client = createArrClient(inst, settings.request_timeout_seconds, logger);
+    if (!(client instanceof RadarrClient)) {
+      res.status(400).json({ error: 'Instance is not a Radarr client.' });
+      return;
+    }
+
+    try {
+      const added = await client.addMovie({
+        tmdb_id: tmdbId,
+        root_folder_path: rootFolderPath,
+        quality_profile_id: qualityProfileId,
+        minimum_availability: minimumAvailability,
+        monitored,
+        search_on_add: searchOnAdd,
+      });
+
+      const titleLabel = added.year ? `${added.title} (${added.year})` : added.title;
+      logger.info(
+        'search',
+        `Added movie "${titleLabel}" (TMDB #${added.tmdb_id}) to "${inst.name}"${added.search_triggered ? ' and triggered immediate search' : ''}`,
+        inst.id,
+      );
+
+      if (added.search_triggered && added.library_movie_id > 0) {
+        store.recordSearch({
+          instance_id: inst.id,
+          media_type: 'movie',
+          external_id: String(added.library_movie_id),
+          title: titleLabel,
+          pass_type: 'missing',
+          command_name: 'MoviesSearch',
+          is_dry_run: false,
+          status: 'triggered',
+        });
+      }
+
+      res.status(201).json({ movie: added });
+    } catch (err) {
+      const message =
+        err instanceof ArrClientError || err instanceof Error
+          ? err.message
+          : 'Failed to add movie to Radarr.';
+      logger.warning(
+        'search',
+        `Failed to add TMDB #${tmdbId} to "${inst.name}": ${message}`,
+        inst.id,
+      );
+      if (err instanceof ArrApiError && (err.statusCode === 400 || err.statusCode === 409)) {
+        res.status(err.statusCode).json({ error: message });
+        return;
+      }
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.post('/api/instances/:id/movies/:movieId/search', async (req: Request, res: Response) => {
+    const id = parseIdParam(String(req.params.id));
+    const movieId = parseIdParam(String(req.params.movieId));
+    if (id === null || movieId === null) {
+      res.status(400).json({ error: 'Invalid instance or movie ID.' });
+      return;
+    }
+
+    const inst = store.getInstance(id);
+    if (!inst) {
+      res.status(404).json({ error: 'Instance not found.' });
+      return;
+    }
+    if (inst.app_type !== 'radarr') {
+      res.status(400).json({ error: 'Movie search requires a Radarr instance.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawTitle = typeof body.title === 'string' ? body.title.trim().slice(0, 200) : '';
+    const titleLabel = rawTitle || `Movie #${movieId}`;
+
+    logger.registerSecret(inst.api_key);
+    const settings = store.getSettings();
+    const client = createArrClient(inst, settings.request_timeout_seconds, logger);
+    if (!(client instanceof RadarrClient)) {
+      res.status(400).json({ error: 'Instance is not a Radarr client.' });
+      return;
+    }
+
+    try {
+      const cmd = await client.triggerMovieSearchById(movieId);
+      store.recordSearch({
+        instance_id: inst.id,
+        media_type: 'movie',
+        external_id: String(movieId),
+        title: titleLabel,
+        pass_type: 'missing',
+        command_name: cmd.commandName,
+        is_dry_run: false,
+        status: 'triggered',
+      });
+      logger.info(
+        'search',
+        `Manual Search Now: triggered ${cmd.commandName} for "${titleLabel}" on "${inst.name}"${cmd.commandId ? ` (command #${cmd.commandId})` : ''}`,
+        inst.id,
+      );
+      res.json({
+        ok: true,
+        command_name: cmd.commandName,
+        command_id: cmd.commandId,
+        status: cmd.status,
+      });
+    } catch (err) {
+      const message =
+        err instanceof ArrClientError || err instanceof Error
+          ? err.message
+          : 'Failed to trigger MoviesSearch on Radarr.';
+      logger.warning(
+        'search',
+        `Manual Search Now failed for "${titleLabel}" on "${inst.name}": ${message}`,
+        inst.id,
+      );
+      res.status(502).json({ error: message });
+    }
   });
 
   // API 404 handler (prevent HTML fallback on unknown /api routes)
