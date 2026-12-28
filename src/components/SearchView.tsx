@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowUpCircle,
   Check,
   Film,
   Loader2,
@@ -368,12 +369,18 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
 
     try {
       const label = movie.year ? `${movie.title} (${movie.year})` : movie.title;
-      await api.triggerLibraryMovieSearch(selectedInstanceId, movie.library_movie_id, label);
+      const isUpgrade = movie.has_file;
+      await api.triggerLibraryMovieSearch(
+        selectedInstanceId,
+        movie.library_movie_id,
+        label,
+        isUpgrade ? 'cutoff' : 'missing',
+      );
       setCardNotices((prev) => ({
         ...prev,
         [movie.tmdb_id]: {
           tone: 'success',
-          text: 'Search queued in Radarr',
+          text: isUpgrade ? 'Upgrade search queued in Radarr' : 'Search queued in Radarr',
         },
       }));
       void onChanged();
@@ -382,7 +389,12 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
         ...prev,
         [movie.tmdb_id]: {
           tone: 'error',
-          text: err instanceof Error ? err.message : 'Unable to trigger search',
+          text:
+            err instanceof Error
+              ? err.message
+              : movie.has_file
+                ? 'Unable to trigger upgrade search'
+                : 'Unable to trigger search',
         },
       }));
     } finally {
@@ -867,37 +879,95 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                     {/* Footer Action Row */}
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                       {movie.in_library ? (
-                        <>
-                          <div className="text-xs flex flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0">
-                            <span
-                              className={
-                                movie.has_file
-                                  ? 'text-emerald-400 font-medium'
-                                  : 'text-amber-400 font-medium'
-                              }
-                            >
-                              In Library · {movie.has_file ? 'Downloaded' : 'Missing'}
-                            </span>
-                            <span className="text-slate-600">·</span>
-                            <span className="text-slate-400">
-                              {movie.monitored ? 'Monitored' : 'Unmonitored'}
-                            </span>
-                          </div>
+                        movie.has_file ? (
+                          <>
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="text-xs flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                                <span className="text-emerald-400 font-medium">
+                                  In Library · Downloaded
+                                </span>
+                                {movie.cutoff_met === true && (
+                                  <>
+                                    <span className="text-slate-600">·</span>
+                                    <span className="text-slate-300">Cutoff Met</span>
+                                  </>
+                                )}
+                                {movie.cutoff_met === false && (
+                                  <>
+                                    <span className="text-slate-600">·</span>
+                                    <span className="text-amber-400">Below Cutoff</span>
+                                  </>
+                                )}
+                                <span className="text-slate-600">·</span>
+                                <span className="text-slate-400">
+                                  {movie.monitored ? 'Monitored' : 'Unmonitored'}
+                                </span>
+                              </div>
+                              {(movie.file_quality || movie.size_on_disk_bytes !== null) && (
+                                <p className="text-[11px] font-mono tabular-nums text-slate-400 truncate">
+                                  {[
+                                    movie.file_quality,
+                                    movie.size_on_disk_bytes !== null
+                                      ? formatBytes(movie.size_on_disk_bytes)
+                                      : null,
+                                  ]
+                                    .filter(Boolean)
+                                    .join(' · ')}
+                                </p>
+                              )}
+                            </div>
 
-                          <button
-                            type="button"
-                            onClick={() => void handleLibrarySearchNow(movie)}
-                            disabled={isTriggeringSearch || !movie.library_movie_id}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#172030] border border-[#2b3952] text-xs font-medium text-slate-100 hover:bg-[#1e2a3f] disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
-                          >
-                            {isTriggeringSearch ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            ) : (
-                              <Search className="w-3.5 h-3.5 text-sky-400" />
-                            )}
-                            <span>Search Now</span>
-                          </button>
-                        </>
+                            <button
+                              type="button"
+                              onClick={() => void handleLibrarySearchNow(movie)}
+                              disabled={isTriggeringSearch || !movie.library_movie_id}
+                              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border text-xs font-medium disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 ${
+                                movie.cutoff_met === false
+                                  ? 'bg-[#172030] border-amber-500/40 text-amber-200 hover:bg-[#1e2a3f]'
+                                  : 'bg-[#172030] border-[#2b3952] text-slate-200 hover:bg-[#1e2a3f]'
+                              }`}
+                            >
+                              {isTriggeringSearch ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <ArrowUpCircle
+                                  className={`w-3.5 h-3.5 ${
+                                    movie.cutoff_met === false
+                                      ? 'text-amber-400'
+                                      : 'text-slate-400'
+                                  }`}
+                                />
+                              )}
+                              <span>Upgrade</span>
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <div className="text-xs flex flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0">
+                              <span className="text-amber-400 font-medium">
+                                In Library · Missing
+                              </span>
+                              <span className="text-slate-600">·</span>
+                              <span className="text-slate-400">
+                                {movie.monitored ? 'Monitored' : 'Unmonitored'}
+                              </span>
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => void handleLibrarySearchNow(movie)}
+                              disabled={isTriggeringSearch || !movie.library_movie_id}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#172030] border border-[#2b3952] text-xs font-medium text-slate-100 hover:bg-[#1e2a3f] disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+                            >
+                              {isTriggeringSearch ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Search className="w-3.5 h-3.5 text-sky-400" />
+                              )}
+                              <span>Search Now</span>
+                            </button>
+                          </>
+                        )
                       ) : (
                         <>
                           <span className="text-[11px] font-mono tabular-nums text-slate-500 truncate">

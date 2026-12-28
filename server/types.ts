@@ -415,6 +415,9 @@ export interface MovieLookupItem {
   monitored: boolean;
   quality_profile_id: number | null;
   path: string | null;
+  file_quality: string | null;
+  size_on_disk_bytes: number | null;
+  cutoff_met: boolean | null;
 }
 
 export interface AddMovieRequestInput {

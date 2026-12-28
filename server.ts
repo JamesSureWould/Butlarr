@@ -1311,6 +1311,8 @@ async function startServer(): Promise<void> {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const rawTitle = typeof body.title === 'string' ? body.title.trim().slice(0, 200) : '';
     const titleLabel = rawTitle || `Movie #${movieId}`;
+    const passType: PassType = body.pass_type === 'cutoff' ? 'cutoff' : 'missing';
+    const actionLabel = passType === 'cutoff' ? 'Manual Upgrade Search' : 'Manual Search Now';
 
     logger.registerSecret(inst.api_key);
     const settings = store.getSettings();
@@ -1327,14 +1329,14 @@ async function startServer(): Promise<void> {
         media_type: 'movie',
         external_id: String(movieId),
         title: titleLabel,
-        pass_type: 'missing',
+        pass_type: passType,
         command_name: cmd.commandName,
         is_dry_run: false,
         status: 'triggered',
       });
       logger.info(
         'search',
-        `Manual Search Now: triggered ${cmd.commandName} for "${titleLabel}" on "${inst.name}"${cmd.commandId ? ` (command #${cmd.commandId})` : ''}`,
+        `${actionLabel}: triggered ${cmd.commandName} for "${titleLabel}" on "${inst.name}"${cmd.commandId ? ` (command #${cmd.commandId})` : ''}`,
         inst.id,
       );
       res.json({
@@ -1342,6 +1344,7 @@ async function startServer(): Promise<void> {
         command_name: cmd.commandName,
         command_id: cmd.commandId,
         status: cmd.status,
+        pass_type: passType,
       });
     } catch (err) {
       const message =
@@ -1350,7 +1353,7 @@ async function startServer(): Promise<void> {
           : 'Failed to trigger MoviesSearch on Radarr.';
       logger.warning(
         'search',
-        `Manual Search Now failed for "${titleLabel}" on "${inst.name}": ${message}`,
+        `${actionLabel} failed for "${titleLabel}" on "${inst.name}": ${message}`,
         inst.id,
       );
       res.status(502).json({ error: message });

@@ -972,6 +972,66 @@ export class RadarrClient extends BaseArrClient {
     return null;
   }
 
+  private extractMovieFileInfo(movie: Record<string, unknown>): {
+    hasFile: boolean;
+    fileQuality: string | null;
+    sizeOnDiskBytes: number | null;
+    hasMovieFileObject: boolean;
+  } {
+    const movieFileObj =
+      movie.movieFile && typeof movie.movieFile === 'object' && !Array.isArray(movie.movieFile)
+        ? (movie.movieFile as Record<string, unknown>)
+        : null;
+
+    let fileQuality: string | null = null;
+    if (movieFileObj && movieFileObj.quality && typeof movieFileObj.quality === 'object') {
+      const outerQuality = movieFileObj.quality as Record<string, unknown>;
+      if (outerQuality.quality && typeof outerQuality.quality === 'object') {
+        const innerName = (outerQuality.quality as Record<string, unknown>).name;
+        if (typeof innerName === 'string' && innerName.trim()) {
+          fileQuality = innerName.trim();
+        }
+      } else if (typeof outerQuality.name === 'string' && outerQuality.name.trim()) {
+        fileQuality = outerQuality.name.trim();
+      }
+    }
+
+    const fileSize =
+      movieFileObj &&
+      typeof movieFileObj.size === 'number' &&
+      Number.isFinite(movieFileObj.size) &&
+      movieFileObj.size > 0
+        ? movieFileObj.size
+        : null;
+    const diskSize =
+      typeof movie.sizeOnDisk === 'number' &&
+      Number.isFinite(movie.sizeOnDisk) &&
+      movie.sizeOnDisk > 0
+        ? movie.sizeOnDisk
+        : null;
+    const sizeOnDiskBytes = fileSize ?? diskSize;
+
+    const hasFile =
+      movie.hasFile === true ||
+      movieFileObj !== null ||
+      (sizeOnDiskBytes !== null && sizeOnDiskBytes > 0);
+
+    return {
+      hasFile,
+      fileQuality,
+      sizeOnDiskBytes,
+      hasMovieFileObject: movieFileObj !== null,
+    };
+  }
+
+  private async getMovieById(movieId: number): Promise<Record<string, unknown> | null> {
+    const data = await this.requestJson('GET', `/movie/${movieId}`);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return null;
+    }
+    return data as Record<string, unknown>;
+  }
+
   async lookupMovies(term: string): Promise<MovieLookupItem[]> {
     const trimmed = term.trim();
     if (!trimmed) return [];
@@ -1046,6 +1106,7 @@ export class RadarrClient extends BaseArrClient {
           : null;
       const moviePath =
         typeof movie.path === 'string' && movie.path.trim() ? movie.path.trim() : null;
+      const fileInfo = inLibrary ? this.extractMovieFileInfo(movie) : null;
 
       results.push({
         tmdb_id: tmdbId,
@@ -1062,13 +1123,83 @@ export class RadarrClient extends BaseArrClient {
         poster_url: this.extractPosterUrl(movie),
         in_library: inLibrary,
         library_movie_id: libraryId,
-        has_file: inLibrary && movie.hasFile === true,
+        has_file: Boolean(fileInfo?.hasFile),
         monitored: inLibrary && movie.monitored === true,
         quality_profile_id: qualityProfileId,
         path: moviePath,
+        file_quality: fileInfo?.fileQuality ?? null,
+        size_on_disk_bytes: fileInfo?.sizeOnDiskBytes ?? null,
+        cutoff_met: null,
       });
 
       if (results.length >= 30) break;
+    }
+
+    // Radarr's /movie/lookup omits movieFile & hasFile for existing library movies.
+    // Hydrate only the matched library IDs in small parallel batches and check quality profiles.
+    const matchedIds = Array.from(
+      new Set(
+        results
+          .map((item) => item.library_movie_id)
+          .filter((id): id is number => id !== null && id > 0),
+      ),
+    );
+
+    if (matchedIds.length > 0) {
+      const profilesPromise = this.getQualityProfiles().catch(() => null);
+      const hydratedById = new Map<number, Record<string, unknown>>();
+
+      const batchSize = 6;
+      for (let idx = 0; idx < matchedIds.length; idx += batchSize) {
+        const chunk = matchedIds.slice(idx, idx + batchSize);
+        const settled = await Promise.allSettled(
+          chunk.map(async (movieId) => ({
+            movieId,
+            record: await this.getMovieById(movieId),
+          })),
+        );
+        for (const outcome of settled) {
+          if (outcome.status === 'fulfilled' && outcome.value.record) {
+            hydratedById.set(outcome.value.movieId, outcome.value.record);
+          }
+        }
+      }
+
+      const profilesById = await profilesPromise;
+
+      for (const item of results) {
+        if (item.library_movie_id === null) continue;
+        const fullMovie = hydratedById.get(item.library_movie_id);
+        if (!fullMovie) continue;
+
+        const fileInfo = this.extractMovieFileInfo(fullMovie);
+        item.has_file = fileInfo.hasFile;
+        item.file_quality = fileInfo.fileQuality;
+        item.size_on_disk_bytes = fileInfo.sizeOnDiskBytes;
+
+        if (typeof fullMovie.monitored === 'boolean') {
+          item.monitored = fullMovie.monitored;
+        }
+        if (typeof fullMovie.qualityProfileId === 'number' && fullMovie.qualityProfileId > 0) {
+          item.quality_profile_id = fullMovie.qualityProfileId;
+        }
+        if (typeof fullMovie.path === 'string' && fullMovie.path.trim()) {
+          item.path = fullMovie.path.trim();
+        }
+
+        if (fileInfo.hasFile && fileInfo.hasMovieFileObject) {
+          const movieFileObj = fullMovie.movieFile as Record<string, unknown>;
+          if (profilesById) {
+            item.cutoff_met = !isMovieCutoffUnmet(fullMovie, profilesById);
+          } else if (typeof movieFileObj.qualityCutoffNotMet === 'boolean') {
+            item.cutoff_met = !movieFileObj.qualityCutoffNotMet;
+          } else {
+            item.cutoff_met = null;
+          }
+        } else {
+          item.cutoff_met = null;
+        }
+      }
     }
 
     return results;

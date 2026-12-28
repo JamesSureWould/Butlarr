@@ -215,12 +215,17 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  triggerLibraryMovieSearch: (instanceId: number, movieId: number, title?: string) =>
+  triggerLibraryMovieSearch: (
+    instanceId: number,
+    movieId: number,
+    title?: string,
+    passType: PassType = 'missing',
+  ) =>
     apiRequest<TriggerMovieSearchResponse>(
       `/api/instances/${instanceId}/movies/${movieId}/search`,
       {
         method: 'POST',
-        body: JSON.stringify({ title }),
+        body: JSON.stringify({ title, pass_type: passType }),
       },
     ),
 };
