@@ -4590,6 +4590,9 @@ export class WhisparrClient extends RadarrClient {
           ? (raw.scene as Record<string, unknown>)
           : null;
     if (!nested) return raw;
+    // IMPORTANT: Never copy raw.id from the outer LookupResource wrapper onto nested.
+    // Whisparr v3 assigns sequential result indices (1, 2, 3, ...) to raw.id on /lookup/*
+    // wrappers, whereas only nested.id (> 0) represents a real library database ID.
     return {
       ...nested,
       ...(typeof nested.foreignId !== 'string' && typeof raw.foreignId === 'string'
@@ -4601,8 +4604,30 @@ export class WhisparrClient extends RadarrClient {
       ...(typeof nested.itemType !== 'string' && typeof raw.itemType === 'string'
         ? { itemType: raw.itemType }
         : {}),
-      ...(typeof nested.id !== 'number' && typeof raw.id === 'number' ? { id: raw.id } : {}),
     };
+  }
+
+  private whisparrRecordMatchesIds(
+    record: Record<string, unknown>,
+    target: { foreignId: string; stashId: string | null; tmdbId: number | null },
+  ): boolean {
+    const recIds = this.extractWhisparrForeignIds(record);
+    const norm = (val: string | null | undefined): string =>
+      typeof val === 'string' ? val.trim().toLowerCase() : '';
+
+    const targetForeign = norm(target.foreignId);
+    const targetStash = norm(target.stashId);
+    const recForeign = norm(recIds.foreignId);
+    const recStash = norm(recIds.stashId);
+
+    if (targetForeign && recForeign && targetForeign === recForeign) return true;
+    if (targetStash && recStash && targetStash === recStash) return true;
+    if (targetForeign && recStash && targetForeign === recStash) return true;
+    if (targetStash && recForeign && targetStash === recForeign) return true;
+    if (target.tmdbId !== null && recIds.tmdbId !== null && target.tmdbId === recIds.tmdbId) {
+      return true;
+    }
+    return false;
   }
 
   private extractWhisparrForeignIds(rec: Record<string, unknown>): {
@@ -4863,32 +4888,73 @@ export class WhisparrClient extends RadarrClient {
     );
     if (matchedIds.length > 0) {
       const hydrated = new Map<number, Record<string, unknown>>();
+      const notFoundIds = new Set<number>();
       const batchSize = 6;
       for (let i = 0; i < matchedIds.length; i += batchSize) {
         const chunk = matchedIds.slice(i, i + batchSize);
         const settled = await Promise.allSettled(
           chunk.map(async (seriesId) => {
-            const rec = await this.requestJson('GET', `/series/${seriesId}`);
-            return {
-              seriesId,
-              rec:
-                rec && typeof rec === 'object' && !Array.isArray(rec)
-                  ? (rec as Record<string, unknown>)
-                  : null,
-            };
+            try {
+              const rec = await this.requestJson('GET', `/series/${seriesId}`);
+              return {
+                seriesId,
+                notFound: false,
+                rec:
+                  rec && typeof rec === 'object' && !Array.isArray(rec)
+                    ? (rec as Record<string, unknown>)
+                    : null,
+              };
+            } catch (err) {
+              if (err instanceof ArrApiError && err.statusCode === 404) {
+                return { seriesId, notFound: true, rec: null };
+              }
+              throw err;
+            }
           }),
         );
         for (const outcome of settled) {
-          if (outcome.status === 'fulfilled' && outcome.value.rec) {
-            hydrated.set(outcome.value.seriesId, outcome.value.rec);
+          if (outcome.status === 'fulfilled') {
+            if (outcome.value.notFound) {
+              notFoundIds.add(outcome.value.seriesId);
+            } else if (outcome.value.rec) {
+              hydrated.set(outcome.value.seriesId, outcome.value.rec);
+            }
           }
         }
       }
 
       for (const item of results) {
         if (item.library_id === null) continue;
+        if (notFoundIds.has(item.library_id)) {
+          item.in_library = false;
+          item.library_id = null;
+          item.has_file = false;
+          item.monitored = false;
+          item.quality_profile_id = null;
+          item.size_on_disk_bytes = null;
+          item.episode_file_count = 0;
+          item.episode_count = 0;
+          continue;
+        }
         const full = hydrated.get(item.library_id);
         if (!full) continue;
+        if (
+          !this.whisparrRecordMatchesIds(full, {
+            foreignId: item.foreign_id,
+            stashId: item.stash_id,
+            tmdbId: item.tmdb_id,
+          })
+        ) {
+          item.in_library = false;
+          item.library_id = null;
+          item.has_file = false;
+          item.monitored = false;
+          item.quality_profile_id = null;
+          item.size_on_disk_bytes = null;
+          item.episode_file_count = 0;
+          item.episode_count = 0;
+          continue;
+        }
         const stats =
           full.statistics && typeof full.statistics === 'object' && !Array.isArray(full.statistics)
             ? (full.statistics as Record<string, unknown>)
@@ -5026,18 +5092,30 @@ export class WhisparrClient extends RadarrClient {
         () => new Map<number, Record<string, unknown>>(),
       );
       const hydratedById = new Map<number, Record<string, unknown>>();
+      const notFoundIds = new Set<number>();
       const batchSize = 6;
       for (let i = 0; i < matchedIds.length; i += batchSize) {
         const chunk = matchedIds.slice(i, i + batchSize);
         const settled = await Promise.allSettled(
-          chunk.map(async (movieId) => ({
-            movieId,
-            record: await this.getMovieById(movieId),
-          })),
+          chunk.map(async (movieId) => {
+            try {
+              const record = await this.getMovieById(movieId);
+              return { movieId, notFound: false, record };
+            } catch (err) {
+              if (err instanceof ArrApiError && err.statusCode === 404) {
+                return { movieId, notFound: true, record: null };
+              }
+              throw err;
+            }
+          }),
         );
         for (const outcome of settled) {
-          if (outcome.status === 'fulfilled' && outcome.value.record) {
-            hydratedById.set(outcome.value.movieId, outcome.value.record);
+          if (outcome.status === 'fulfilled') {
+            if (outcome.value.notFound) {
+              notFoundIds.add(outcome.value.movieId);
+            } else if (outcome.value.record) {
+              hydratedById.set(outcome.value.movieId, outcome.value.record);
+            }
           }
         }
       }
@@ -5046,8 +5124,40 @@ export class WhisparrClient extends RadarrClient {
 
       for (const item of results) {
         if (item.library_id === null) continue;
+        if (notFoundIds.has(item.library_id)) {
+          item.in_library = false;
+          item.library_id = null;
+          item.has_file = false;
+          item.monitored = false;
+          item.quality_profile_id = null;
+          item.file_quality = null;
+          item.size_on_disk_bytes = null;
+          item.cutoff_met = null;
+          continue;
+        }
         const full = hydratedById.get(item.library_id);
         if (!full) continue;
+
+        // Defense-in-depth: confirm the hydrated library record actually matches this
+        // search item's external ID (foreignId / stashId / tmdbId) so an unrelated DB row
+        // can never be misattributed to a non-library lookup result.
+        if (
+          !this.whisparrRecordMatchesIds(full, {
+            foreignId: item.foreign_id,
+            stashId: item.stash_id,
+            tmdbId: item.tmdb_id,
+          })
+        ) {
+          item.in_library = false;
+          item.library_id = null;
+          item.has_file = false;
+          item.monitored = false;
+          item.quality_profile_id = null;
+          item.file_quality = null;
+          item.size_on_disk_bytes = null;
+          item.cutoff_met = null;
+          continue;
+        }
 
         const fileInfo = this.extractMovieFileInfo(full);
         item.has_file = fileInfo.hasFile;
@@ -5211,15 +5321,35 @@ export class WhisparrClient extends RadarrClient {
       );
     }
 
-    if (typeof lookedUp.id === 'number' && lookedUp.id > 0) {
-      throw new ArrApiError(
-        `"${String(lookedUp.title ?? foreignId)}" is already in your Whisparr library.`,
-        409,
-        '/movie',
-      );
-    }
-
     const ids = this.extractWhisparrForeignIds(lookedUp);
+
+    if (typeof lookedUp.id === 'number' && lookedUp.id > 0) {
+      let confirmedInLibrary = false;
+      try {
+        const existing = await this.getMovieById(lookedUp.id);
+        if (
+          existing &&
+          this.whisparrRecordMatchesIds(existing, {
+            foreignId: ids.foreignId || foreignId,
+            stashId: ids.stashId,
+            tmdbId: ids.tmdbId,
+          })
+        ) {
+          confirmedInLibrary = true;
+        }
+      } catch (err) {
+        if (!(err instanceof ArrApiError && err.statusCode === 404)) {
+          confirmedInLibrary = true;
+        }
+      }
+      if (confirmedInLibrary) {
+        throw new ArrApiError(
+          `"${String(lookedUp.title ?? foreignId)}" is already in your Whisparr library.`,
+          409,
+          '/movie',
+        );
+      }
+    }
     const title =
       typeof lookedUp.title === 'string' && lookedUp.title.trim()
         ? lookedUp.title.trim()
