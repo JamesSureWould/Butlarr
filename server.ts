@@ -5,9 +5,11 @@ import express, { type Request, type Response } from 'express';
 import {
   ArrApiError,
   ArrClientError,
+  LidarrClient,
   RadarrClient,
   ReadarrClient,
   SonarrClient,
+  WhisparrClient,
   createArrClient,
 } from './server/arrClient.ts';
 import { DatabaseStore } from './server/db.ts';
@@ -23,6 +25,7 @@ import {
   CHAPTARR_MONITOR_OPTIONS,
   DEFAULT_API_VERSION_BY_APP,
   DEFAULT_SEARCH_TARGET_BY_APP,
+  LIDARR_MONITOR_OPTIONS,
   RADARR_MINIMUM_AVAILABILITIES,
   SONARR_MONITOR_OPTIONS,
   SONARR_SERIES_TYPES,
@@ -34,6 +37,9 @@ import {
   type InstanceCreateInput,
   type InstanceRecord,
   type InstanceUpdateInput,
+  type LidarrItemType,
+  type LidarrLookupTypeFilter,
+  type LidarrMonitorOption,
   type LogLevel,
   type MetadataProfileOption,
   type PassType,
@@ -48,6 +54,8 @@ import {
   type SonarrMonitorOption,
   type SonarrSearchMode,
   type SonarrSeriesType,
+  type WhisparrItemType,
+  type WhisparrLookupTypeFilter,
   type WhisparrMode,
 } from './server/types.ts';
 
@@ -173,6 +181,13 @@ function isChaptarrMediaFormat(val: unknown): val is ChaptarrMediaFormat {
   return (
     typeof val === 'string' &&
     (CHAPTARR_MEDIA_FORMATS as readonly string[]).includes(val)
+  );
+}
+
+function isLidarrMonitorOption(val: unknown): val is LidarrMonitorOption {
+  return (
+    typeof val === 'string' &&
+    (LIDARR_MONITOR_OPTIONS as readonly string[]).includes(val)
   );
 }
 
@@ -1038,7 +1053,7 @@ async function startServer(): Promise<void> {
     res.json({ deleted: true, id });
   });
 
-  // Search & Quick-Add (Radarr, Sonarr, Chaptarr/Readarr)
+  // Search & Quick-Add (Radarr, Sonarr, Lidarr, Chaptarr/Readarr, Whisparr)
   app.get('/api/instances/:id/add-options', async (req: Request, res: Response) => {
     const id = parseIdParam(String(req.params.id));
     if (id === null) {
@@ -1054,11 +1069,14 @@ async function startServer(): Promise<void> {
     if (
       inst.app_type !== 'radarr' &&
       inst.app_type !== 'sonarr' &&
+      inst.app_type !== 'lidarr' &&
       inst.app_type !== 'chaptarr' &&
-      inst.app_type !== 'readarr'
+      inst.app_type !== 'readarr' &&
+      inst.app_type !== 'whisparr'
     ) {
       res.status(400).json({
-        error: 'Quick-add options are currently supported for Radarr, Sonarr, and Chaptarr instances.',
+        error:
+          'Quick-add options are supported for Radarr, Sonarr, Lidarr, Chaptarr, Readarr, and Whisparr instances.',
       });
       return;
     }
@@ -1069,6 +1087,7 @@ async function startServer(): Promise<void> {
     if (
       !(client instanceof RadarrClient) &&
       !(client instanceof SonarrClient) &&
+      !(client instanceof LidarrClient) &&
       !(client instanceof ReadarrClient)
     ) {
       res.status(400).json({ error: 'Instance does not support quick-add options.' });
@@ -1079,7 +1098,7 @@ async function startServer(): Promise<void> {
       const [rootFolders, qualityProfiles, metadataProfiles] = await Promise.all([
         client.getRootFolders(),
         client.getQualityProfileOptions(),
-        client instanceof ReadarrClient
+        client instanceof ReadarrClient || client instanceof LidarrClient
           ? client.getMetadataProfileOptions().catch((): MetadataProfileOption[] => [])
           : Promise.resolve<MetadataProfileOption[]>([]),
       ]);
@@ -1093,6 +1112,10 @@ async function startServer(): Promise<void> {
         saved &&
         saved.chaptarr_metadata_profile_id > 0 &&
         metadataProfiles.some((m) => m.id === saved.chaptarr_metadata_profile_id);
+      const savedLidarrMetadataValid =
+        saved &&
+        saved.lidarr_metadata_profile_id > 0 &&
+        metadataProfiles.some((m) => m.id === saved.lidarr_metadata_profile_id);
 
       const inferredMediaFormat: ChaptarrMediaFormat =
         inst.search_target === 'ebooks'
@@ -1119,6 +1142,10 @@ async function startServer(): Promise<void> {
           : (metadataProfiles[0]?.id ?? saved?.chaptarr_metadata_profile_id ?? 0),
         chaptarr_monitor: saved?.chaptarr_monitor ?? ('specificBook' as const),
         chaptarr_media_format: saved?.chaptarr_media_format ?? inferredMediaFormat,
+        lidarr_metadata_profile_id: savedLidarrMetadataValid
+          ? saved.lidarr_metadata_profile_id
+          : (metadataProfiles[0]?.id ?? saved?.lidarr_metadata_profile_id ?? 0),
+        lidarr_monitor: saved?.lidarr_monitor ?? ('all' as const),
       };
 
       res.json({
@@ -1159,11 +1186,14 @@ async function startServer(): Promise<void> {
     if (
       inst.app_type !== 'radarr' &&
       inst.app_type !== 'sonarr' &&
+      inst.app_type !== 'lidarr' &&
       inst.app_type !== 'chaptarr' &&
-      inst.app_type !== 'readarr'
+      inst.app_type !== 'readarr' &&
+      inst.app_type !== 'whisparr'
     ) {
       res.status(400).json({
-        error: 'Quick-add defaults are currently supported for Radarr, Sonarr, and Chaptarr instances.',
+        error:
+          'Quick-add defaults are supported for Radarr, Sonarr, Lidarr, Chaptarr, Readarr, and Whisparr instances.',
       });
       return;
     }
@@ -1211,6 +1241,17 @@ async function startServer(): Promise<void> {
       ? body.chaptarr_media_format
       : undefined;
 
+    const rawLidarrMetadataProfileId = parseOptionalNumber(body.lidarr_metadata_profile_id);
+    const lidarrMetadataProfileId =
+      rawLidarrMetadataProfileId !== undefined &&
+      Number.isSafeInteger(rawLidarrMetadataProfileId) &&
+      rawLidarrMetadataProfileId > 0
+        ? rawLidarrMetadataProfileId
+        : undefined;
+    const lidarrMonitor = isLidarrMonitorOption(body.lidarr_monitor)
+      ? body.lidarr_monitor
+      : undefined;
+
     try {
       const saved = store.upsertInstanceAddDefaults(inst.id, {
         root_folder_path: rootFolderPath,
@@ -1224,6 +1265,8 @@ async function startServer(): Promise<void> {
         chaptarr_metadata_profile_id: chaptarrMetadataProfileId,
         chaptarr_monitor: chaptarrMonitor,
         chaptarr_media_format: chaptarrMediaFormat,
+        lidarr_metadata_profile_id: lidarrMetadataProfileId,
+        lidarr_monitor: lidarrMonitor,
       });
       logger.info(
         'search',
@@ -1959,6 +2002,534 @@ async function startServer(): Promise<void> {
         err instanceof ArrClientError || err instanceof Error
           ? err.message
           : `Failed to trigger BookSearch on ${inst.app_type}.`;
+      logger.warning(
+        'search',
+        `${actionLabel} failed for "${titleLabel}" on "${inst.name}": ${message}`,
+        inst.id,
+      );
+      res.status(502).json({ error: message });
+    }
+  });
+
+  // Search & Quick-Add: Whisparr (v3 Scenes/Movies & v2 Sites)
+  app.get('/api/instances/:id/lookup/whisparr', async (req: Request, res: Response) => {
+    const id = parseIdParam(String(req.params.id));
+    if (id === null) {
+      res.status(400).json({ error: 'Invalid instance ID.' });
+      return;
+    }
+
+    const inst = store.getInstance(id);
+    if (!inst) {
+      res.status(404).json({ error: 'Instance not found.' });
+      return;
+    }
+    if (inst.app_type !== 'whisparr') {
+      res.status(400).json({ error: 'This lookup requires a Whisparr instance.' });
+      return;
+    }
+
+    const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (!query) {
+      res.status(400).json({ error: 'Enter a scene title, studio, performer, or Stash ID to search.' });
+      return;
+    }
+    if (query.length > 200) {
+      res.status(400).json({ error: 'Search query must be 200 characters or fewer.' });
+      return;
+    }
+
+    const rawType = typeof req.query.type === 'string' ? req.query.type.trim().toLowerCase() : 'all';
+    const typeFilter: WhisparrLookupTypeFilter =
+      rawType === 'scene' || rawType === 'movie' ? rawType : 'all';
+
+    logger.registerSecret(inst.api_key);
+    const settings = store.getSettings();
+    const client = createArrClient(inst, settings.request_timeout_seconds, logger);
+    if (!(client instanceof WhisparrClient)) {
+      res.status(400).json({ error: 'Instance is not a Whisparr client.' });
+      return;
+    }
+
+    try {
+      const results = await client.lookupWhisparr(query, typeFilter);
+      res.json({
+        instance_id: inst.id,
+        query,
+        whisparr_mode: inst.whisparr_mode,
+        results,
+      });
+    } catch (err) {
+      const message =
+        err instanceof ArrClientError || err instanceof Error
+          ? err.message
+          : 'Lookup failed on Whisparr.';
+      logger.warning(
+        'search',
+        `Whisparr lookup "${query}" failed on "${inst.name}": ${message}`,
+        inst.id,
+      );
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.post('/api/instances/:id/whisparr', async (req: Request, res: Response) => {
+    const id = parseIdParam(String(req.params.id));
+    if (id === null) {
+      res.status(400).json({ error: 'Invalid instance ID.' });
+      return;
+    }
+
+    const inst = store.getInstance(id);
+    if (!inst) {
+      res.status(404).json({ error: 'Instance not found.' });
+      return;
+    }
+    if (inst.app_type !== 'whisparr') {
+      res.status(400).json({ error: 'Adding scenes or movies requires a Whisparr instance.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const foreignId =
+      typeof body.foreign_id === 'string' ? body.foreign_id.trim() : '';
+    if (!foreignId || foreignId.length > 128) {
+      res.status(400).json({ error: 'A valid foreign_id is required.' });
+      return;
+    }
+
+    const rawItemType = typeof body.item_type === 'string' ? body.item_type.trim().toLowerCase() : '';
+    const itemType: WhisparrItemType =
+      rawItemType === 'movie' || rawItemType === 'scene' || rawItemType === 'site'
+        ? rawItemType
+        : inst.whisparr_mode === 'v2'
+          ? 'site'
+          : 'scene';
+
+    const lookupHint =
+      typeof body.lookup_hint === 'string' && body.lookup_hint.trim()
+        ? body.lookup_hint.trim().slice(0, 200)
+        : undefined;
+
+    const rootFolderPath =
+      typeof body.root_folder_path === 'string' ? body.root_folder_path.trim() : '';
+    if (!rootFolderPath || rootFolderPath.length > 512) {
+      res.status(400).json({ error: 'A valid root_folder_path is required.' });
+      return;
+    }
+
+    const qualityProfileId = parseOptionalNumber(body.quality_profile_id);
+    if (
+      qualityProfileId === undefined ||
+      !Number.isSafeInteger(qualityProfileId) ||
+      qualityProfileId <= 0
+    ) {
+      res.status(400).json({ error: 'A valid quality_profile_id is required.' });
+      return;
+    }
+
+    const monitored = parseOptionalBoolean(body.monitored) ?? true;
+    const searchOnAdd = parseOptionalBoolean(body.search_on_add) ?? true;
+
+    logger.registerSecret(inst.api_key);
+    const settings = store.getSettings();
+    const client = createArrClient(inst, settings.request_timeout_seconds, logger);
+    if (!(client instanceof WhisparrClient)) {
+      res.status(400).json({ error: 'Instance is not a Whisparr client.' });
+      return;
+    }
+
+    try {
+      const added = await client.addWhisparrItem({
+        foreign_id: foreignId,
+        item_type: itemType,
+        lookup_hint: lookupHint,
+        root_folder_path: rootFolderPath,
+        quality_profile_id: qualityProfileId,
+        monitored,
+        search_on_add: searchOnAdd,
+      });
+
+      const titleLabel = added.studio ? `${added.studio} - ${added.title}` : added.title;
+      logger.info(
+        'search',
+        `Added Whisparr ${added.item_type} "${titleLabel}" (${added.foreign_id}) to "${inst.name}"${added.search_triggered ? ' and triggered immediate search' : ''}`,
+        inst.id,
+      );
+
+      if (added.search_triggered && added.library_id > 0) {
+        store.recordSearch({
+          instance_id: inst.id,
+          media_type:
+            added.item_type === 'movie'
+              ? 'movie'
+              : added.item_type === 'site'
+                ? 'episode'
+                : 'scene',
+          external_id: String(added.library_id),
+          title: titleLabel,
+          pass_type: 'missing',
+          command_name: inst.whisparr_mode === 'v2' ? 'SeriesSearch' : 'MoviesSearch',
+          is_dry_run: false,
+          status: 'triggered',
+        });
+      }
+
+      res.status(201).json({ item: added });
+    } catch (err) {
+      const message =
+        err instanceof ArrClientError || err instanceof Error
+          ? err.message
+          : 'Failed to add item to Whisparr.';
+      logger.warning(
+        'search',
+        `Failed to add Whisparr item ${foreignId} to "${inst.name}": ${message}`,
+        inst.id,
+      );
+      if (err instanceof ArrApiError && (err.statusCode === 400 || err.statusCode === 409)) {
+        res.status(err.statusCode).json({ error: message });
+        return;
+      }
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.post('/api/instances/:id/whisparr/:itemId/search', async (req: Request, res: Response) => {
+    const id = parseIdParam(String(req.params.id));
+    const itemId = parseIdParam(String(req.params.itemId));
+    if (id === null || itemId === null) {
+      res.status(400).json({ error: 'Invalid instance or item ID.' });
+      return;
+    }
+
+    const inst = store.getInstance(id);
+    if (!inst) {
+      res.status(404).json({ error: 'Instance not found.' });
+      return;
+    }
+    if (inst.app_type !== 'whisparr') {
+      res.status(400).json({ error: 'This search action requires a Whisparr instance.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawTitle = typeof body.title === 'string' ? body.title.trim().slice(0, 200) : '';
+    const titleLabel = rawTitle || `Item #${itemId}`;
+    const passType: PassType = body.pass_type === 'cutoff' ? 'cutoff' : 'missing';
+    const actionLabel = passType === 'cutoff' ? 'Manual Whisparr Upgrade' : 'Manual Whisparr Search';
+
+    logger.registerSecret(inst.api_key);
+    const settings = store.getSettings();
+    const client = createArrClient(inst, settings.request_timeout_seconds, logger);
+    if (!(client instanceof WhisparrClient)) {
+      res.status(400).json({ error: 'Instance is not a Whisparr client.' });
+      return;
+    }
+
+    try {
+      const cmd = await client.triggerWhisparrSearchById(itemId);
+      store.recordSearch({
+        instance_id: inst.id,
+        media_type: inst.whisparr_mode === 'v2' ? 'episode' : 'scene',
+        external_id: String(itemId),
+        title: titleLabel,
+        pass_type: passType,
+        command_name: cmd.commandName,
+        is_dry_run: false,
+        status: 'triggered',
+      });
+      logger.info(
+        'search',
+        `${actionLabel}: triggered ${cmd.commandName} for "${titleLabel}" on "${inst.name}"${cmd.commandId ? ` (command #${cmd.commandId})` : ''}`,
+        inst.id,
+      );
+      res.json({
+        ok: true,
+        command_name: cmd.commandName,
+        command_id: cmd.commandId,
+        status: cmd.status,
+        pass_type: passType,
+      });
+    } catch (err) {
+      const message =
+        err instanceof ArrClientError || err instanceof Error
+          ? err.message
+          : 'Failed to trigger search on Whisparr.';
+      logger.warning(
+        'search',
+        `${actionLabel} failed for "${titleLabel}" on "${inst.name}": ${message}`,
+        inst.id,
+      );
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.get('/api/instances/:id/lookup/music', async (req: Request, res: Response) => {
+    const id = parseIdParam(String(req.params.id));
+    if (id === null) {
+      res.status(400).json({ error: 'Invalid instance ID.' });
+      return;
+    }
+
+    const inst = store.getInstance(id);
+    if (!inst) {
+      res.status(404).json({ error: 'Instance not found.' });
+      return;
+    }
+    if (inst.app_type !== 'lidarr') {
+      res.status(400).json({ error: 'Music lookup requires a Lidarr instance.' });
+      return;
+    }
+
+    const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (!query) {
+      res.status(400).json({ error: 'Enter an artist name, album title, or MusicBrainz ID.' });
+      return;
+    }
+    if (query.length > 200) {
+      res.status(400).json({ error: 'Search query must be 200 characters or fewer.' });
+      return;
+    }
+
+    const rawType = typeof req.query.type === 'string' ? req.query.type.trim().toLowerCase() : 'all';
+    const typeFilter: LidarrLookupTypeFilter =
+      rawType === 'artist' || rawType === 'album' ? rawType : 'all';
+
+    logger.registerSecret(inst.api_key);
+    const settings = store.getSettings();
+    const client = createArrClient(inst, settings.request_timeout_seconds, logger);
+    if (!(client instanceof LidarrClient)) {
+      res.status(400).json({ error: 'Instance is not a Lidarr client.' });
+      return;
+    }
+
+    try {
+      const results = await client.lookupMusic(query, typeFilter);
+      res.json({
+        instance_id: inst.id,
+        query,
+        results,
+      });
+    } catch (err) {
+      const message =
+        err instanceof ArrClientError || err instanceof Error
+          ? err.message
+          : 'Music lookup failed on Lidarr.';
+      logger.warning(
+        'search',
+        `Lidarr lookup "${query}" failed on "${inst.name}": ${message}`,
+        inst.id,
+      );
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.post('/api/instances/:id/music', async (req: Request, res: Response) => {
+    const id = parseIdParam(String(req.params.id));
+    if (id === null) {
+      res.status(400).json({ error: 'Invalid instance ID.' });
+      return;
+    }
+
+    const inst = store.getInstance(id);
+    if (!inst) {
+      res.status(404).json({ error: 'Instance not found.' });
+      return;
+    }
+    if (inst.app_type !== 'lidarr') {
+      res.status(400).json({ error: 'Adding artists or albums requires a Lidarr instance.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const foreignId =
+      typeof body.foreign_id === 'string' ? body.foreign_id.trim() : '';
+    if (!foreignId || foreignId.length > 128) {
+      res.status(400).json({ error: 'A valid foreign_id is required.' });
+      return;
+    }
+
+    const rawItemType =
+      typeof body.item_type === 'string' ? body.item_type.trim().toLowerCase() : '';
+    if (rawItemType !== 'artist' && rawItemType !== 'album') {
+      res.status(400).json({ error: 'item_type must be "artist" or "album".' });
+      return;
+    }
+    const itemType: LidarrItemType = rawItemType;
+
+    const lookupHint =
+      typeof body.lookup_hint === 'string' && body.lookup_hint.trim()
+        ? body.lookup_hint.trim().slice(0, 200)
+        : undefined;
+
+    const rootFolderPath =
+      typeof body.root_folder_path === 'string' ? body.root_folder_path.trim() : '';
+    if (!rootFolderPath || rootFolderPath.length > 512) {
+      res.status(400).json({ error: 'A valid root_folder_path is required.' });
+      return;
+    }
+
+    const qualityProfileId = parseOptionalNumber(body.quality_profile_id);
+    if (
+      qualityProfileId === undefined ||
+      !Number.isSafeInteger(qualityProfileId) ||
+      qualityProfileId <= 0
+    ) {
+      res.status(400).json({ error: 'A valid quality_profile_id is required.' });
+      return;
+    }
+
+    const metadataProfileId = parseOptionalNumber(body.metadata_profile_id);
+    if (
+      metadataProfileId === undefined ||
+      !Number.isSafeInteger(metadataProfileId) ||
+      metadataProfileId <= 0
+    ) {
+      res.status(400).json({ error: 'A valid metadata_profile_id is required.' });
+      return;
+    }
+
+    const monitor: LidarrMonitorOption = isLidarrMonitorOption(body.monitor)
+      ? body.monitor
+      : 'all';
+    const monitored = parseOptionalBoolean(body.monitored) ?? true;
+    const searchOnAdd = parseOptionalBoolean(body.search_on_add) ?? true;
+
+    logger.registerSecret(inst.api_key);
+    const settings = store.getSettings();
+    const client = createArrClient(inst, settings.request_timeout_seconds, logger);
+    if (!(client instanceof LidarrClient)) {
+      res.status(400).json({ error: 'Instance is not a Lidarr client.' });
+      return;
+    }
+
+    try {
+      const added = await client.addMusicItem({
+        foreign_id: foreignId,
+        item_type: itemType,
+        lookup_hint: lookupHint,
+        root_folder_path: rootFolderPath,
+        quality_profile_id: qualityProfileId,
+        metadata_profile_id: metadataProfileId,
+        monitor,
+        monitored,
+        search_on_add: searchOnAdd,
+      });
+
+      const titleLabel = added.artist_name
+        ? `${added.artist_name} - ${added.title}`
+        : added.title;
+      logger.info(
+        'search',
+        `Added Lidarr ${added.item_type} "${titleLabel}" (${added.foreign_id}) to "${inst.name}"${added.search_triggered ? ' and triggered immediate search' : ''}`,
+        inst.id,
+      );
+
+      if (added.search_triggered && added.library_id > 0) {
+        store.recordSearch({
+          instance_id: inst.id,
+          media_type: added.item_type === 'artist' ? 'artist' : 'album',
+          external_id:
+            added.item_type === 'artist'
+              ? `artist:${added.library_id}`
+              : String(added.library_id),
+          parent_id: added.library_artist_id ? String(added.library_artist_id) : null,
+          title: titleLabel,
+          pass_type: 'missing',
+          command_name: added.item_type === 'artist' ? 'ArtistSearch' : 'AlbumSearch',
+          is_dry_run: false,
+          status: 'triggered',
+        });
+      }
+
+      res.status(201).json({ item: added });
+    } catch (err) {
+      const message =
+        err instanceof ArrClientError || err instanceof Error
+          ? err.message
+          : 'Failed to add item to Lidarr.';
+      logger.warning(
+        'search',
+        `Failed to add Lidarr ${itemType} ${foreignId} to "${inst.name}": ${message}`,
+        inst.id,
+      );
+      if (err instanceof ArrApiError && (err.statusCode === 400 || err.statusCode === 409)) {
+        res.status(err.statusCode).json({ error: message });
+        return;
+      }
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.post('/api/instances/:id/music/:itemId/search', async (req: Request, res: Response) => {
+    const id = parseIdParam(String(req.params.id));
+    const itemId = parseIdParam(String(req.params.itemId));
+    if (id === null || itemId === null) {
+      res.status(400).json({ error: 'Invalid instance or item ID.' });
+      return;
+    }
+
+    const inst = store.getInstance(id);
+    if (!inst) {
+      res.status(404).json({ error: 'Instance not found.' });
+      return;
+    }
+    if (inst.app_type !== 'lidarr') {
+      res.status(400).json({ error: 'This search action requires a Lidarr instance.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawItemType =
+      typeof body.item_type === 'string' ? body.item_type.trim().toLowerCase() : '';
+    if (rawItemType !== 'artist' && rawItemType !== 'album') {
+      res.status(400).json({ error: 'item_type must be "artist" or "album".' });
+      return;
+    }
+    const itemType: LidarrItemType = rawItemType;
+    const rawTitle = typeof body.title === 'string' ? body.title.trim().slice(0, 200) : '';
+    const titleLabel =
+      rawTitle || `${itemType === 'artist' ? 'Artist' : 'Album'} #${itemId}`;
+    const passType: PassType = body.pass_type === 'cutoff' ? 'cutoff' : 'missing';
+    const actionLabel = passType === 'cutoff' ? 'Manual Lidarr Upgrade' : 'Manual Lidarr Search';
+
+    logger.registerSecret(inst.api_key);
+    const settings = store.getSettings();
+    const client = createArrClient(inst, settings.request_timeout_seconds, logger);
+    if (!(client instanceof LidarrClient)) {
+      res.status(400).json({ error: 'Instance is not a Lidarr client.' });
+      return;
+    }
+
+    try {
+      const cmd = await client.triggerMusicSearchById(itemId, itemType);
+      store.recordSearch({
+        instance_id: inst.id,
+        media_type: itemType,
+        external_id: itemType === 'artist' ? `artist:${itemId}` : String(itemId),
+        title: titleLabel,
+        pass_type: passType,
+        command_name: cmd.commandName,
+        is_dry_run: false,
+        status: 'triggered',
+      });
+      logger.info(
+        'search',
+        `${actionLabel}: triggered ${cmd.commandName} for "${titleLabel}" on "${inst.name}"${cmd.commandId ? ` (command #${cmd.commandId})` : ''}`,
+        inst.id,
+      );
+      res.json({
+        ok: true,
+        command_name: cmd.commandName,
+        command_id: cmd.commandId,
+        status: cmd.status,
+        pass_type: passType,
+      });
+    } catch (err) {
+      const message =
+        err instanceof ArrClientError || err instanceof Error
+          ? err.message
+          : 'Failed to trigger search on Lidarr.';
       logger.warning(
         'search',
         `${actionLabel} failed for "${titleLabel}" on "${inst.name}": ${message}`,

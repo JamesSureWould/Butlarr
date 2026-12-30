@@ -31,7 +31,7 @@ const NAV_ITEMS: { id: TabId; label: string; subtitle: string; icon: typeof Layo
   {
     id: 'search',
     label: 'Search',
-    subtitle: 'Look up movies in Radarr, TV shows in Sonarr, or ebooks and audiobooks in Chaptarr with quick-add defaults and manual search triggers.',
+    subtitle: 'Look up movies in Radarr, TV shows in Sonarr, music in Lidarr, books in Chaptarr, or scenes and movies in Whisparr with quick-add defaults and manual search triggers.',
     icon: Search,
   },
   {

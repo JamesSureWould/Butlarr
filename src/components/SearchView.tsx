@@ -3,8 +3,11 @@ import {
   ArrowUpCircle,
   BookOpen,
   Check,
+  Disc3,
   Film,
+  Flame,
   Loader2,
+  Music,
   Plus,
   RefreshCw,
   Save,
@@ -21,14 +24,19 @@ import {
   type ChaptarrMonitorOption,
   type Instance,
   type InstanceAddDefaults,
+  type LidarrLookupTypeFilter,
+  type LidarrMonitorOption,
   type MetadataProfileOption,
   type MovieLookupItem,
+  type MusicLookupItem,
   type QualityProfileOption,
   type RadarrMinimumAvailability,
   type RootFolderOption,
   type SeriesLookupItem,
   type SonarrMonitorOption,
   type SonarrSeriesType,
+  type WhisparrLookupItem,
+  type WhisparrLookupTypeFilter,
 } from '../types';
 
 interface SearchViewProps {
@@ -37,7 +45,7 @@ interface SearchViewProps {
   onChanged: () => Promise<void>;
 }
 
-type MediaScope = 'movies' | 'tv' | 'books';
+type MediaScope = 'movies' | 'tv' | 'music' | 'books' | 'whisparr';
 
 interface CardNotice {
   tone: 'success' | 'error';
@@ -80,6 +88,16 @@ const CHAPTARR_MEDIA_FORMAT_CHOICES: { value: ChaptarrMediaFormat; label: string
   { value: 'both', label: 'Ebook & Audiobook' },
   { value: 'ebook', label: 'Ebook Only' },
   { value: 'audiobook', label: 'Audiobook Only' },
+];
+
+const LIDARR_MONITOR_CHOICES: { value: LidarrMonitorOption; label: string }[] = [
+  { value: 'all', label: 'All Albums' },
+  { value: 'future', label: 'Future Albums' },
+  { value: 'missing', label: 'Missing Albums' },
+  { value: 'existing', label: 'Existing Albums' },
+  { value: 'latest', label: 'Latest Album' },
+  { value: 'first', label: 'First Album' },
+  { value: 'none', label: 'None' },
 ];
 
 function formatBookMonitorLabel(book: BookLookupItem): string {
@@ -174,11 +192,20 @@ function defaultsEqual(
       a.sonarr_season_folder === b.sonarr_season_folder
     );
   }
-  return (
-    a.chaptarr_metadata_profile_id === b.chaptarr_metadata_profile_id &&
-    a.chaptarr_monitor === b.chaptarr_monitor &&
-    a.chaptarr_media_format === b.chaptarr_media_format
-  );
+  if (scope === 'books') {
+    return (
+      a.chaptarr_metadata_profile_id === b.chaptarr_metadata_profile_id &&
+      a.chaptarr_monitor === b.chaptarr_monitor &&
+      a.chaptarr_media_format === b.chaptarr_media_format
+    );
+  }
+  if (scope === 'music') {
+    return (
+      a.lidarr_metadata_profile_id === b.lidarr_metadata_profile_id &&
+      a.lidarr_monitor === b.lidarr_monitor
+    );
+  }
+  return true;
 }
 
 export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchViewProps) {
@@ -190,15 +217,25 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
     () => instances.filter((inst) => inst.app_type === 'sonarr'),
     [instances],
   );
+  const lidarrInstances = useMemo(
+    () => instances.filter((inst) => inst.app_type === 'lidarr'),
+    [instances],
+  );
   const bookInstances = useMemo(
     () => instances.filter((inst) => inst.app_type === 'chaptarr' || inst.app_type === 'readarr'),
+    [instances],
+  );
+  const whisparrInstances = useMemo(
+    () => instances.filter((inst) => inst.app_type === 'whisparr'),
     [instances],
   );
 
   const [scope, setScope] = useState<MediaScope>(() => {
     if (radarrInstances.length > 0) return 'movies';
     if (sonarrInstances.length > 0) return 'tv';
+    if (lidarrInstances.length > 0) return 'music';
     if (bookInstances.length > 0) return 'books';
+    if (whisparrInstances.length > 0) return 'whisparr';
     return 'movies';
   });
 
@@ -207,12 +244,18 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
       ? radarrInstances
       : scope === 'tv'
         ? sonarrInstances
-        : bookInstances;
+        : scope === 'music'
+          ? lidarrInstances
+          : scope === 'books'
+            ? bookInstances
+            : whisparrInstances;
 
   const [selectedInstanceId, setSelectedInstanceId] = useState<number | null>(() => {
     if (radarrInstances.length > 0) return radarrInstances[0].id;
     if (sonarrInstances.length > 0) return sonarrInstances[0].id;
+    if (lidarrInstances.length > 0) return lidarrInstances[0].id;
     if (bookInstances.length > 0) return bookInstances[0].id;
+    if (whisparrInstances.length > 0) return whisparrInstances[0].id;
     return null;
   });
 
@@ -226,12 +269,20 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
       initializedScopeRef.current = true;
       setScope('tv');
       setSelectedInstanceId(sonarrInstances[0].id);
+    } else if (lidarrInstances.length > 0) {
+      initializedScopeRef.current = true;
+      setScope('music');
+      setSelectedInstanceId(lidarrInstances[0].id);
     } else if (bookInstances.length > 0) {
       initializedScopeRef.current = true;
       setScope('books');
       setSelectedInstanceId(bookInstances[0].id);
+    } else if (whisparrInstances.length > 0) {
+      initializedScopeRef.current = true;
+      setScope('whisparr');
+      setSelectedInstanceId(whisparrInstances[0].id);
     }
-  }, [radarrInstances, sonarrInstances, bookInstances]);
+  }, [radarrInstances, sonarrInstances, lidarrInstances, bookInstances, whisparrInstances]);
 
   // Keep selected instance valid for the active media scope
   useEffect(() => {
@@ -267,9 +318,13 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
   // Search query & results state
   const [queryInput, setQueryInput] = useState('');
   const [lastSubmittedQuery, setLastSubmittedQuery] = useState('');
+  const [whisparrTypeFilter, setWhisparrTypeFilter] = useState<WhisparrLookupTypeFilter>('all');
+  const [musicTypeFilter, setMusicTypeFilter] = useState<LidarrLookupTypeFilter>('all');
   const [movieResults, setMovieResults] = useState<MovieLookupItem[]>([]);
   const [seriesResults, setSeriesResults] = useState<SeriesLookupItem[]>([]);
+  const [musicResults, setMusicResults] = useState<MusicLookupItem[]>([]);
   const [bookResults, setBookResults] = useState<BookLookupItem[]>([]);
+  const [whisparrResults, setWhisparrResults] = useState<WhisparrLookupItem[]>([]);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [brokenPosters, setBrokenPosters] = useState<Record<string, true>>({});
@@ -288,6 +343,10 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
   lastQueryRef.current = lastSubmittedQuery;
   const activeScopeRef = useRef<MediaScope>(scope);
   activeScopeRef.current = scope;
+  const whisparrFilterRef = useRef<WhisparrLookupTypeFilter>(whisparrTypeFilter);
+  whisparrFilterRef.current = whisparrTypeFilter;
+  const musicFilterRef = useRef<LidarrLookupTypeFilter>(musicTypeFilter);
+  musicFilterRef.current = musicTypeFilter;
 
   const loadInstanceOptions = useCallback(async (instanceId: number) => {
     const gen = ++optionsGenRef.current;
@@ -321,57 +380,96 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
     }
   }, []);
 
-  const runSearch = useCallback(async (targetScope: MediaScope, instanceId: number, term: string) => {
-    const trimmed = term.trim();
-    if (!trimmed) return;
-    const gen = ++searchGenRef.current;
-    setSearching(true);
-    setSearchError(null);
-    setLastSubmittedQuery(trimmed);
-    setOverrideItemKey(null);
-    setOverrideForm(null);
-    setCardNotices({});
-    try {
-      if (targetScope === 'movies') {
-        const data = await api.lookupMovies(instanceId, trimmed);
+  const runSearch = useCallback(
+    async (
+      targetScope: MediaScope,
+      instanceId: number,
+      term: string,
+      whisparrTypeOverride?: WhisparrLookupTypeFilter,
+      musicTypeOverride?: LidarrLookupTypeFilter,
+    ) => {
+      const trimmed = term.trim();
+      if (!trimmed) return;
+      const gen = ++searchGenRef.current;
+      setSearching(true);
+      setSearchError(null);
+      setLastSubmittedQuery(trimmed);
+      setOverrideItemKey(null);
+      setOverrideForm(null);
+      setCardNotices({});
+      try {
+        if (targetScope === 'movies') {
+          const data = await api.lookupMovies(instanceId, trimmed);
+          if (gen !== searchGenRef.current) return;
+          setMovieResults(data.results);
+          setSeriesResults([]);
+          setMusicResults([]);
+          setBookResults([]);
+          setWhisparrResults([]);
+        } else if (targetScope === 'tv') {
+          const data = await api.lookupSeries(instanceId, trimmed);
+          if (gen !== searchGenRef.current) return;
+          setSeriesResults(data.results);
+          setMovieResults([]);
+          setMusicResults([]);
+          setBookResults([]);
+          setWhisparrResults([]);
+        } else if (targetScope === 'music') {
+          const filter = musicTypeOverride ?? musicFilterRef.current;
+          const data = await api.lookupMusic(instanceId, trimmed, filter);
+          if (gen !== searchGenRef.current) return;
+          setMusicResults(data.results);
+          setMovieResults([]);
+          setSeriesResults([]);
+          setBookResults([]);
+          setWhisparrResults([]);
+        } else if (targetScope === 'books') {
+          const data = await api.lookupBooks(instanceId, trimmed);
+          if (gen !== searchGenRef.current) return;
+          setBookResults(data.results);
+          setMovieResults([]);
+          setSeriesResults([]);
+          setMusicResults([]);
+          setWhisparrResults([]);
+        } else {
+          const filter = whisparrTypeOverride ?? whisparrFilterRef.current;
+          const data = await api.lookupWhisparr(instanceId, trimmed, filter);
+          if (gen !== searchGenRef.current) return;
+          setWhisparrResults(data.results);
+          setMovieResults([]);
+          setSeriesResults([]);
+          setMusicResults([]);
+          setBookResults([]);
+        }
+        setBrokenPosters({});
+      } catch (err) {
         if (gen !== searchGenRef.current) return;
-        setMovieResults(data.results);
-        setSeriesResults([]);
-        setBookResults([]);
-      } else if (targetScope === 'tv') {
-        const data = await api.lookupSeries(instanceId, trimmed);
-        if (gen !== searchGenRef.current) return;
-        setSeriesResults(data.results);
         setMovieResults([]);
-        setBookResults([]);
-      } else {
-        const data = await api.lookupBooks(instanceId, trimmed);
-        if (gen !== searchGenRef.current) return;
-        setBookResults(data.results);
-        setMovieResults([]);
         setSeriesResults([]);
+        setMusicResults([]);
+        setBookResults([]);
+        setWhisparrResults([]);
+        setSearchError(
+          err instanceof Error
+            ? err.message
+            : targetScope === 'movies'
+              ? 'Movie lookup failed'
+              : targetScope === 'tv'
+                ? 'TV series lookup failed'
+                : targetScope === 'music'
+                  ? 'Music lookup failed'
+                  : targetScope === 'books'
+                    ? 'Book lookup failed'
+                    : 'Whisparr lookup failed',
+        );
+      } finally {
+        if (gen === searchGenRef.current) {
+          setSearching(false);
+        }
       }
-      setBrokenPosters({});
-    } catch (err) {
-      if (gen !== searchGenRef.current) return;
-      setMovieResults([]);
-      setSeriesResults([]);
-      setBookResults([]);
-      setSearchError(
-        err instanceof Error
-          ? err.message
-          : targetScope === 'movies'
-            ? 'Movie lookup failed'
-            : targetScope === 'tv'
-              ? 'TV series lookup failed'
-              : 'Book lookup failed',
-      );
-    } finally {
-      if (gen === searchGenRef.current) {
-        setSearching(false);
-      }
-    }
-  }, []);
+    },
+    [],
+  );
 
   // Load add options whenever selected instance changes; re-run active query if within same scope
   useEffect(() => {
@@ -404,7 +502,9 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
     lastQueryRef.current = '';
     setMovieResults([]);
     setSeriesResults([]);
+    setMusicResults([]);
     setBookResults([]);
+    setWhisparrResults([]);
     setSearchError(null);
     setOverrideItemKey(null);
     setOverrideForm(null);
@@ -416,7 +516,11 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
         ? radarrInstances
         : nextScope === 'tv'
           ? sonarrInstances
-          : bookInstances;
+          : nextScope === 'music'
+            ? lidarrInstances
+            : nextScope === 'books'
+              ? bookInstances
+              : whisparrInstances;
     setSelectedInstanceId(nextInstances[0]?.id ?? null);
   };
 
@@ -433,7 +537,9 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
     setLastSubmittedQuery('');
     setMovieResults([]);
     setSeriesResults([]);
+    setMusicResults([]);
     setBookResults([]);
+    setWhisparrResults([]);
     setSearchError(null);
     setOverrideItemKey(null);
     setOverrideForm(null);
@@ -485,6 +591,8 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
       chaptarr_metadata_profile_id: metadataProfiles[0]?.id ?? 1,
       chaptarr_monitor: 'specificBook',
       chaptarr_media_format: 'both',
+      lidarr_metadata_profile_id: metadataProfiles[0]?.id ?? 1,
+      lidarr_monitor: 'all',
     };
 
   const handleOpenMovieOverride = (movie: MovieLookupItem) => {
@@ -516,6 +624,28 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
 
   const handleOpenBookOverride = (book: BookLookupItem) => {
     const key = book.foreign_book_id;
+    if (overrideItemKey === key) {
+      setOverrideItemKey(null);
+      setOverrideForm(null);
+      return;
+    }
+    setOverrideItemKey(key);
+    setOverrideForm({ ...buildBaseDefaults() });
+  };
+
+  const handleOpenWhisparrOverride = (item: WhisparrLookupItem) => {
+    const key = `${item.item_type}:${item.foreign_id}`;
+    if (overrideItemKey === key) {
+      setOverrideItemKey(null);
+      setOverrideForm(null);
+      return;
+    }
+    setOverrideItemKey(key);
+    setOverrideForm({ ...buildBaseDefaults() });
+  };
+
+  const handleOpenMusicOverride = (item: MusicLookupItem) => {
+    const key = `${item.item_type}:${item.foreign_id}`;
     if (overrideItemKey === key) {
       setOverrideItemKey(null);
       setOverrideForm(null);
@@ -919,35 +1049,326 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
     }
   };
 
+  const submitAddWhisparrItem = async (
+    item: WhisparrLookupItem,
+    config: InstanceAddDefaults,
+  ) => {
+    if (selectedInstanceId === null) return;
+    const key = `${item.item_type}:${item.foreign_id}`;
+    if (!config.root_folder_path.trim() || config.quality_profile_id <= 0) {
+      setCardNotices((prev) => ({
+        ...prev,
+        [key]: {
+          tone: 'error',
+          text: 'Select a root folder and quality profile before adding.',
+        },
+      }));
+      return;
+    }
+
+    setBusyAdds((prev) => ({ ...prev, [key]: true }));
+    setCardNotices((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+
+    try {
+      const lookupHint = item.studio ? `${item.studio} ${item.title}` : item.title;
+      const { item: added } = await api.addWhisparrItem(selectedInstanceId, {
+        foreign_id: item.foreign_id,
+        item_type: item.item_type,
+        lookup_hint: lookupHint,
+        root_folder_path: config.root_folder_path,
+        quality_profile_id: config.quality_profile_id,
+        monitored: config.monitored,
+        search_on_add: config.search_on_add,
+      });
+
+      setWhisparrResults((prev) =>
+        prev.map((entry) =>
+          entry.foreign_id === item.foreign_id && entry.item_type === item.item_type
+            ? {
+                ...entry,
+                in_library: true,
+                library_id: added.library_id,
+                monitored: added.monitored,
+                has_file: added.has_file,
+                quality_profile_id: config.quality_profile_id,
+              }
+            : entry,
+        ),
+      );
+      if (overrideItemKey === key) {
+        setOverrideItemKey(null);
+        setOverrideForm(null);
+      }
+      setCardNotices((prev) => ({
+        ...prev,
+        [key]: {
+          tone: 'success',
+          text: added.search_triggered
+            ? 'Added to Whisparr · Search queued'
+            : 'Added to Whisparr',
+        },
+      }));
+      void onChanged();
+    } catch (err) {
+      setCardNotices((prev) => ({
+        ...prev,
+        [key]: {
+          tone: 'error',
+          text: err instanceof Error ? err.message : 'Failed to add to Whisparr',
+        },
+      }));
+    } finally {
+      setBusyAdds((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  };
+
+  const handleLibraryWhisparrSearch = async (
+    item: WhisparrLookupItem,
+    isUpgrade: boolean,
+  ) => {
+    if (selectedInstanceId === null || !item.library_id) return;
+    const key = `${item.item_type}:${item.foreign_id}`;
+    setBusySearches((prev) => ({ ...prev, [key]: true }));
+    setCardNotices((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+
+    try {
+      const label = item.studio ? `${item.studio} - ${item.title}` : item.title;
+      await api.triggerLibraryWhisparrSearch(
+        selectedInstanceId,
+        item.library_id,
+        label,
+        isUpgrade ? 'cutoff' : 'missing',
+      );
+      setCardNotices((prev) => ({
+        ...prev,
+        [key]: {
+          tone: 'success',
+          text: isUpgrade
+            ? 'Upgrade search queued in Whisparr'
+            : 'Search queued in Whisparr',
+        },
+      }));
+      void onChanged();
+    } catch (err) {
+      setCardNotices((prev) => ({
+        ...prev,
+        [key]: {
+          tone: 'error',
+          text:
+            err instanceof Error
+              ? err.message
+              : isUpgrade
+                ? 'Unable to trigger upgrade search'
+                : 'Unable to trigger search',
+        },
+      }));
+    } finally {
+      setBusySearches((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  };
+
+  const submitAddMusicItem = async (item: MusicLookupItem, config: InstanceAddDefaults) => {
+    if (selectedInstanceId === null) return;
+    const key = `${item.item_type}:${item.foreign_id}`;
+    const metadataProfileId =
+      config.lidarr_metadata_profile_id > 0
+        ? config.lidarr_metadata_profile_id
+        : (metadataProfiles[0]?.id ?? 1);
+    if (!config.root_folder_path.trim() || config.quality_profile_id <= 0 || metadataProfileId <= 0) {
+      setCardNotices((prev) => ({
+        ...prev,
+        [key]: {
+          tone: 'error',
+          text: 'Select a root folder, quality profile, and metadata profile before adding.',
+        },
+      }));
+      return;
+    }
+
+    setBusyAdds((prev) => ({ ...prev, [key]: true }));
+    setCardNotices((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+
+    try {
+      const lookupHint = item.artist_name ? `${item.artist_name} ${item.title}` : item.title;
+      const { item: added } = await api.addMusicItem(selectedInstanceId, {
+        foreign_id: item.foreign_id,
+        item_type: item.item_type,
+        lookup_hint: lookupHint,
+        root_folder_path: config.root_folder_path,
+        quality_profile_id: config.quality_profile_id,
+        metadata_profile_id: metadataProfileId,
+        monitor: config.lidarr_monitor,
+        monitored: config.monitored,
+        search_on_add: config.search_on_add,
+      });
+
+      setMusicResults((prev) =>
+        prev.map((entry) =>
+          entry.foreign_id === item.foreign_id && entry.item_type === item.item_type
+            ? {
+                ...entry,
+                in_library: true,
+                library_id: added.library_id,
+                library_artist_id: added.library_artist_id,
+                monitored: added.monitored,
+                quality_profile_id: config.quality_profile_id,
+                metadata_profile_id: metadataProfileId,
+              }
+            : entry,
+        ),
+      );
+      if (overrideItemKey === key) {
+        setOverrideItemKey(null);
+        setOverrideForm(null);
+      }
+      setCardNotices((prev) => ({
+        ...prev,
+        [key]: {
+          tone: 'success',
+          text: added.search_triggered
+            ? 'Added to Lidarr · Search queued'
+            : 'Added to Lidarr',
+        },
+      }));
+      void onChanged();
+    } catch (err) {
+      setCardNotices((prev) => ({
+        ...prev,
+        [key]: {
+          tone: 'error',
+          text: err instanceof Error ? err.message : 'Failed to add to Lidarr',
+        },
+      }));
+    } finally {
+      setBusyAdds((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  };
+
+  const handleLibraryMusicSearch = async (item: MusicLookupItem, isUpgrade: boolean) => {
+    if (selectedInstanceId === null || !item.library_id) return;
+    const key = `${item.item_type}:${item.foreign_id}`;
+    setBusySearches((prev) => ({ ...prev, [key]: true }));
+    setCardNotices((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+
+    try {
+      const label = item.artist_name ? `${item.artist_name} - ${item.title}` : item.title;
+      await api.triggerLibraryMusicSearch(
+        selectedInstanceId,
+        item.library_id,
+        item.item_type,
+        label,
+        isUpgrade ? 'cutoff' : 'missing',
+      );
+      setCardNotices((prev) => ({
+        ...prev,
+        [key]: {
+          tone: 'success',
+          text: isUpgrade
+            ? 'Upgrade search queued in Lidarr'
+            : 'Search queued in Lidarr',
+        },
+      }));
+      void onChanged();
+    } catch (err) {
+      setCardNotices((prev) => ({
+        ...prev,
+        [key]: {
+          tone: 'error',
+          text:
+            err instanceof Error
+              ? err.message
+              : isUpgrade
+                ? 'Unable to trigger upgrade search'
+                : 'Unable to trigger search',
+        },
+      }));
+    } finally {
+      setBusySearches((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+  };
+
   const activeTheme =
     scope === 'movies'
       ? APP_THEME_BY_TYPE.radarr
       : scope === 'tv'
         ? APP_THEME_BY_TYPE.sonarr
-        : APP_THEME_BY_TYPE.chaptarr;
+        : scope === 'music'
+          ? APP_THEME_BY_TYPE.lidarr
+          : scope === 'books'
+            ? APP_THEME_BY_TYPE.chaptarr
+            : APP_THEME_BY_TYPE.whisparr;
 
   const activeAppBadge =
     scope === 'movies'
       ? 'RADARR'
       : scope === 'tv'
         ? 'SONARR'
-        : selectedInstance?.app_type === 'readarr'
-          ? 'READARR'
-          : 'CHAPTARR';
+        : scope === 'music'
+          ? 'LIDARR'
+          : scope === 'books'
+            ? selectedInstance?.app_type === 'readarr'
+              ? 'READARR'
+              : 'CHAPTARR'
+            : selectedInstance?.whisparr_mode === 'v2'
+              ? 'WHISPARR V2'
+              : 'WHISPARR V3';
+
+  const isSelectedWhisparrV2 =
+    scope === 'whisparr' && selectedInstance?.whisparr_mode === 'v2';
 
   const activeResultsCount =
     scope === 'movies'
       ? movieResults.length
       : scope === 'tv'
         ? seriesResults.length
-        : bookResults.length;
+        : scope === 'music'
+          ? musicResults.length
+          : scope === 'books'
+            ? bookResults.length
+            : whisparrResults.length;
 
   const activeInLibraryCount =
     scope === 'movies'
       ? movieResults.filter((m) => m.in_library).length
       : scope === 'tv'
         ? seriesResults.filter((s) => s.in_library).length
-        : bookResults.filter((b) => b.in_library).length;
+        : scope === 'music'
+          ? musicResults.filter((m) => m.in_library).length
+          : scope === 'books'
+            ? bookResults.filter((b) => b.in_library).length
+            : whisparrResults.filter((w) => w.in_library).length;
 
   return (
     <div className="space-y-6">
@@ -992,6 +1413,20 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
               <button
                 type="button"
                 role="tab"
+                aria-selected={scope === 'music'}
+                onClick={() => handleSwitchScope('music')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  scope === 'music'
+                    ? 'bg-[#172133] text-emerald-400'
+                    : 'text-slate-400 hover:text-slate-100'
+                }`}
+              >
+                <Music className="w-3.5 h-3.5 shrink-0" />
+                <span>Music</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
                 aria-selected={scope === 'books'}
                 onClick={() => handleSwitchScope('books')}
                 className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
@@ -1003,11 +1438,21 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                 <BookOpen className="w-3.5 h-3.5 shrink-0" />
                 <span>Books</span>
               </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={scope === 'whisparr'}
+                onClick={() => handleSwitchScope('whisparr')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  scope === 'whisparr'
+                    ? 'bg-[#172133] text-rose-400'
+                    : 'text-slate-400 hover:text-slate-100'
+                }`}
+              >
+                <Flame className="w-3.5 h-3.5 shrink-0" />
+                <span>Whisparr</span>
+              </button>
             </div>
-
-            <span className="text-xs text-slate-500 hidden md:inline">
-              Music coming later
-            </span>
           </div>
 
           {selectedInstance && (
@@ -1028,22 +1473,34 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
               <Film className="w-8 h-8 text-orange-400 mx-auto mb-3" />
             ) : scope === 'tv' ? (
               <Tv className="w-8 h-8 text-sky-400 mx-auto mb-3" />
-            ) : (
+            ) : scope === 'music' ? (
+              <Music className="w-8 h-8 text-emerald-400 mx-auto mb-3" />
+            ) : scope === 'books' ? (
               <BookOpen className="w-8 h-8 text-violet-400 mx-auto mb-3" />
+            ) : (
+              <Flame className="w-8 h-8 text-rose-400 mx-auto mb-3" />
             )}
             <h2 className="text-sm font-semibold text-slate-100 mb-1.5">
               {scope === 'movies'
                 ? 'No Radarr instance connected yet'
                 : scope === 'tv'
                   ? 'No Sonarr instance connected yet'
-                  : 'No Chaptarr instance connected yet'}
+                  : scope === 'music'
+                    ? 'No Lidarr instance connected yet'
+                    : scope === 'books'
+                      ? 'No Chaptarr instance connected yet'
+                      : 'No Whisparr instance connected yet'}
             </h2>
             <p className="text-xs text-slate-400 mb-4 leading-relaxed">
               {scope === 'movies'
                 ? 'Movie search uses your Radarr instance directly to look up titles, check your library, and add new movies without any extra API keys.'
                 : scope === 'tv'
                   ? 'TV show search uses your Sonarr instance directly to look up series, check downloaded episodes, and add new shows without any extra API keys.'
-                  : 'Book and audiobook search connects directly to your Chaptarr instance to look up titles, check library files, and add books without any extra API keys.'}
+                  : scope === 'music'
+                    ? 'Music search connects directly to your Lidarr instance to look up artists and albums, check downloaded tracks, and quick-add without any extra API keys.'
+                    : scope === 'books'
+                      ? 'Book and audiobook search connects directly to your Chaptarr instance to look up titles, check library files, and add books without any extra API keys.'
+                      : 'Whisparr search connects directly to your Whisparr instance to look up scenes, movies, or sites, check your library, and quick-add without any extra API keys.'}
             </p>
             <button
               type="button"
@@ -1055,7 +1512,11 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                 ? 'Add Radarr Instance'
                 : scope === 'tv'
                   ? 'Add Sonarr Instance'
-                  : 'Add Chaptarr Instance'}
+                  : scope === 'music'
+                    ? 'Add Lidarr Instance'
+                    : scope === 'books'
+                      ? 'Add Chaptarr Instance'
+                      : 'Add Whisparr Instance'}
             </button>
           </div>
         ) : (
@@ -1068,7 +1529,11 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                     ? 'Radarr Instance'
                     : scope === 'tv'
                       ? 'Sonarr Instance'
-                      : 'Chaptarr Instance'}
+                      : scope === 'music'
+                        ? 'Lidarr Instance'
+                        : scope === 'books'
+                          ? 'Chaptarr Instance'
+                          : 'Whisparr Instance'}
                 </label>
                 <select
                   id="search-arr-instance"
@@ -1079,7 +1544,11 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                       ? 'focus:border-orange-400/70'
                       : scope === 'tv'
                         ? 'focus:border-sky-400/70'
-                        : 'focus:border-violet-400/70'
+                        : scope === 'music'
+                          ? 'focus:border-emerald-400/70'
+                          : scope === 'books'
+                            ? 'focus:border-violet-400/70'
+                            : 'focus:border-rose-400/70'
                   }`}
                 >
                   {scopeInstances.map((inst) => (
@@ -1089,6 +1558,60 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                   ))}
                 </select>
               </div>
+
+              {scope === 'music' && (
+                <div className="md:w-36 shrink-0">
+                  <label htmlFor="search-music-type" className="sr-only">
+                    Lidarr Item Type
+                  </label>
+                  <select
+                    id="search-music-type"
+                    value={musicTypeFilter}
+                    onChange={(e) => {
+                      const nextFilter = e.target.value as LidarrLookupTypeFilter;
+                      setMusicTypeFilter(nextFilter);
+                      if (lastSubmittedQuery && selectedInstanceId !== null) {
+                        void runSearch(
+                          'music',
+                          selectedInstanceId,
+                          lastSubmittedQuery,
+                          undefined,
+                          nextFilter,
+                        );
+                      }
+                    }}
+                    className="w-full h-10 px-3 rounded-md bg-[#0b1019] border border-[#28354d] text-sm text-slate-100 focus:outline-none focus:border-emerald-400/70"
+                  >
+                    <option value="all">All Types</option>
+                    <option value="artist">Artists</option>
+                    <option value="album">Albums</option>
+                  </select>
+                </div>
+              )}
+
+              {scope === 'whisparr' && selectedInstance?.whisparr_mode !== 'v2' && (
+                <div className="md:w-36 shrink-0">
+                  <label htmlFor="search-whisparr-type" className="sr-only">
+                    Whisparr Item Type
+                  </label>
+                  <select
+                    id="search-whisparr-type"
+                    value={whisparrTypeFilter}
+                    onChange={(e) => {
+                      const nextFilter = e.target.value as WhisparrLookupTypeFilter;
+                      setWhisparrTypeFilter(nextFilter);
+                      if (lastSubmittedQuery && selectedInstanceId !== null) {
+                        void runSearch('whisparr', selectedInstanceId, lastSubmittedQuery, nextFilter);
+                      }
+                    }}
+                    className="w-full h-10 px-3 rounded-md bg-[#0b1019] border border-[#28354d] text-sm text-slate-100 focus:outline-none focus:border-rose-400/70"
+                  >
+                    <option value="all">All Types</option>
+                    <option value="scene">Scenes</option>
+                    <option value="movie">Movies</option>
+                  </select>
+                </div>
+              )}
 
               <div className="relative flex-1 min-w-0">
                 <Search className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -1101,7 +1624,13 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                       ? 'Search movies by title, tmdb:603, or imdb:tt0133093...'
                       : scope === 'tv'
                         ? 'Search TV shows by title, tvdb:81189, or imdb:tt0903747...'
-                        : 'Search ebooks & audiobooks by title, author, ISBN, or ASIN...'
+                        : scope === 'music'
+                          ? 'Search artists or albums by name, or lidarr:<MusicBrainz ID>...'
+                          : scope === 'books'
+                            ? 'Search ebooks & audiobooks by title, author, ISBN, or ASIN...'
+                            : selectedInstance?.whisparr_mode === 'v2'
+                              ? 'Search sites or studios in Whisparr v2...'
+                              : 'Search scenes & movies by title, studio, performer, or stash:<uuid>...'
                   }
                   className="w-full h-10 pl-9 pr-9 rounded-md bg-[#0b1019] border border-[#28354d] text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400/70"
                   autoComplete="off"
@@ -1176,9 +1705,13 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                       ? 'Radarr'
                       : scope === 'tv'
                         ? 'Sonarr'
-                        : selectedInstance?.app_type === 'readarr'
-                          ? 'Readarr'
-                          : 'Chaptarr'}
+                        : scope === 'music'
+                          ? 'Lidarr'
+                          : scope === 'books'
+                            ? selectedInstance?.app_type === 'readarr'
+                              ? 'Readarr'
+                              : 'Chaptarr'
+                            : 'Whisparr'}
                     …
                   </span>
                 </div>
@@ -1194,13 +1727,19 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                         ? 'lg:grid-cols-3'
                         : scope === 'tv'
                           ? 'lg:grid-cols-4'
-                          : selectedInstance?.app_type === 'chaptarr'
+                          : scope === 'music'
                             ? metadataProfiles.length > 0
-                              ? 'lg:grid-cols-5'
-                              : 'lg:grid-cols-4'
-                            : metadataProfiles.length > 0
                               ? 'lg:grid-cols-4'
                               : 'lg:grid-cols-3'
+                            : scope === 'books'
+                              ? selectedInstance?.app_type === 'chaptarr'
+                                ? metadataProfiles.length > 0
+                                  ? 'lg:grid-cols-5'
+                                  : 'lg:grid-cols-4'
+                                : metadataProfiles.length > 0
+                                  ? 'lg:grid-cols-4'
+                                  : 'lg:grid-cols-3'
+                              : 'lg:grid-cols-2'
                     }`}
                   >
                     <div className="space-y-1">
@@ -1454,6 +1993,72 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                         )}
                       </>
                     )}
+
+                    {scope === 'music' && (
+                      <>
+                        {metadataProfiles.length > 0 && (
+                          <div className="space-y-1">
+                            <label
+                              htmlFor="quick-add-lidarr-metadata"
+                              className="block text-[11px] font-medium text-slate-400"
+                            >
+                              Metadata Profile
+                            </label>
+                            <select
+                              id="quick-add-lidarr-metadata"
+                              value={draftDefaults.lidarr_metadata_profile_id}
+                              onChange={(e) =>
+                                setDraftDefaults((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        lidarr_metadata_profile_id: Number(e.target.value),
+                                      }
+                                    : prev,
+                                )
+                              }
+                              className="w-full h-9 px-2.5 rounded-md bg-[#0b1019] border border-[#28354d] text-xs text-slate-100 focus:outline-none focus:border-emerald-400/70"
+                            >
+                              {metadataProfiles.map((profile) => (
+                                <option key={profile.id} value={profile.id}>
+                                  {profile.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+
+                        <div className="space-y-1">
+                          <label
+                            htmlFor="quick-add-lidarr-monitor"
+                            className="block text-[11px] font-medium text-slate-400"
+                          >
+                            Artist Monitor
+                          </label>
+                          <select
+                            id="quick-add-lidarr-monitor"
+                            value={draftDefaults.lidarr_monitor}
+                            onChange={(e) =>
+                              setDraftDefaults((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      lidarr_monitor: e.target.value as LidarrMonitorOption,
+                                    }
+                                  : prev,
+                              )
+                            }
+                            className="w-full h-9 px-2.5 rounded-md bg-[#0b1019] border border-[#28354d] text-xs text-slate-100 focus:outline-none focus:border-emerald-400/70"
+                          >
+                            {LIDARR_MONITOR_CHOICES.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
@@ -1599,7 +2204,13 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                   ? 'Search for movies to add to Radarr'
                   : scope === 'tv'
                     ? 'Search for TV shows to add to Sonarr'
-                    : 'Search for ebooks & audiobooks to add to Chaptarr'}
+                    : scope === 'music'
+                      ? 'Search for artists & albums to add to Lidarr'
+                      : scope === 'books'
+                        ? 'Search for ebooks & audiobooks to add to Chaptarr'
+                        : isSelectedWhisparrV2
+                          ? 'Search for sites to add to Whisparr'
+                          : 'Search for scenes & movies to add to Whisparr'}
               </h2>
               <p className="text-xs text-slate-400 max-w-md mx-auto leading-relaxed">
                 {scope === 'movies' ? (
@@ -1617,11 +2228,29 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                     already in Sonarr display downloaded episode progress and a quick search or
                     upgrade button.
                   </>
-                ) : (
+                ) : scope === 'music' ? (
+                  <>
+                    Enter an artist name, album title, or MusicBrainz ID (
+                    <span className="font-mono text-slate-300">lidarr:&lt;mbid&gt;</span>). Filter
+                    by Artists or Albums above, and quick-add or upgrade existing items in one click.
+                  </>
+                ) : scope === 'books' ? (
                   <>
                     Enter a book title, author name, ISBN, or ASIN. Pick your Ebook or Audiobook
                     root folder and quality profile above to quick-add in one click, or override per
                     book with Options.
+                  </>
+                ) : isSelectedWhisparrV2 ? (
+                  <>
+                    Enter a site or studio name, or a TPDB ID (
+                    <span className="font-mono text-slate-300">tpdb:123</span>). Sites already in
+                    Whisparr display downloaded episode counts and a quick search or upgrade action.
+                  </>
+                ) : (
+                  <>
+                    Enter a scene title, movie title, performer, studio, or StashDB / TPDB ID (
+                    <span className="font-mono text-slate-300">stash:&lt;id&gt;</span>). Filter by
+                    Scenes or Movies above, and quick-add or upgrade existing items in one click.
                   </>
                 )}
               </p>
@@ -1637,12 +2266,44 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                   ? 'movies'
                   : scope === 'tv'
                     ? 'TV shows'
-                    : 'books or audiobooks'}{' '}
+                    : scope === 'music'
+                      ? musicTypeFilter === 'artist'
+                        ? 'artists'
+                        : musicTypeFilter === 'album'
+                          ? 'albums'
+                          : 'artists or albums'
+                      : scope === 'books'
+                        ? 'books or audiobooks'
+                        : isSelectedWhisparrV2
+                          ? 'sites'
+                          : whisparrTypeFilter === 'scene'
+                            ? 'scenes'
+                            : whisparrTypeFilter === 'movie'
+                              ? 'movies'
+                              : 'scenes or movies'}{' '}
                 found matching &ldquo;{lastSubmittedQuery}&rdquo;
               </p>
               <p className="text-xs text-slate-400">
                 {scope === 'books' ? (
                   'Try searching by book title, author name, or ISBN / ASIN.'
+                ) : scope === 'music' ? (
+                  <>
+                    Try a different artist or album spelling, a MusicBrainz ID with{' '}
+                    <span className="font-mono text-slate-300">lidarr:</span>, or switch the type
+                    filter above to <span className="text-slate-300">All Types</span>.
+                  </>
+                ) : scope === 'whisparr' ? (
+                  isSelectedWhisparrV2 ? (
+                    <>
+                      Try a different site or studio name, or a direct{' '}
+                      <span className="font-mono text-slate-300">tpdb:</span> identifier.
+                    </>
+                  ) : (
+                    <>
+                      Try a shorter title, performer, studio name, or switch the type filter above
+                      to <span className="text-slate-300">All Types</span>.
+                    </>
+                  )
                 ) : (
                   <>
                     Try a shorter title, release year, or direct{' '}
@@ -2896,6 +3557,817 @@ export function SearchView({ instances, onNavigateToAdd, onChanged }: SearchView
                               )}
                               <span>
                                 {overrideForm.search_on_add ? 'Add & Search' : 'Add Book'}
+                              </span>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Whisparr Results Grid */}
+          {!searching && scope === 'whisparr' && whisparrResults.length > 0 && (
+            <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+              {whisparrResults.map((item) => {
+                const key = `${item.item_type}:${item.foreign_id}`;
+                const posterFailed = Boolean(brokenPosters[key]);
+                const showPoster = Boolean(item.poster_url) && !posterFailed;
+                const runtimeLabel = formatRuntime(item.runtime_minutes);
+                const isAdding = Boolean(busyAdds[key]);
+                const isTriggeringSearch = Boolean(busySearches[key]);
+                const isOverrideOpen = overrideItemKey === key && overrideForm !== null;
+                const notice = cardNotices[key];
+
+                const typeLabel =
+                  item.item_type === 'movie'
+                    ? 'Movie'
+                    : item.item_type === 'site'
+                      ? 'Site'
+                      : 'Scene';
+
+                const releaseLabel = item.release_date
+                  ? item.release_date.slice(0, 10)
+                  : item.year
+                    ? String(item.year)
+                    : null;
+
+                const metaParts: string[] = [typeLabel];
+                if (item.studio) metaParts.push(item.studio);
+                if (releaseLabel) metaParts.push(releaseLabel);
+                if (runtimeLabel) metaParts.push(runtimeLabel);
+
+                const sizeLabel = formatBytes(item.size_on_disk_bytes);
+                const fileDetailsParts: string[] = [];
+                if (item.item_type === 'site') {
+                  const downloaded = item.episode_file_count ?? 0;
+                  const total = item.episode_count ?? 0;
+                  if (total > 0) {
+                    fileDetailsParts.push(`${downloaded}/${total} scenes`);
+                  } else if (downloaded > 0) {
+                    fileDetailsParts.push(`${downloaded} scenes`);
+                  }
+                } else if (item.file_quality) {
+                  fileDetailsParts.push(item.file_quality);
+                }
+                if (sizeLabel) fileDetailsParts.push(sizeLabel);
+                const fileStatsLine = fileDetailsParts.join(' · ');
+
+                const shortId =
+                  item.foreign_id.length > 16
+                    ? `${item.foreign_id.slice(0, 8)}…${item.foreign_id.slice(-4)}`
+                    : item.foreign_id;
+
+                return (
+                  <article
+                    key={key}
+                    className="rounded-lg bg-[#111722] border border-[#1f293b] p-4 flex flex-col gap-3"
+                  >
+                    <div className="flex gap-4">
+                      {/* Cover / Screenshot */}
+                      <div className="w-[80px] h-[120px] rounded-md bg-[#0b1019] border border-[#1f293b] overflow-hidden shrink-0 flex items-center justify-center">
+                        {showPoster ? (
+                          <img
+                            src={item.poster_url!}
+                            alt={`${item.title} cover`}
+                            loading="lazy"
+                            referrerPolicy="no-referrer"
+                            onError={() =>
+                              setBrokenPosters((prev) => ({ ...prev, [key]: true }))
+                            }
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <Flame className="w-7 h-7 text-slate-600" />
+                        )}
+                      </div>
+
+                      {/* Details Column */}
+                      <div className="flex-1 min-w-0 flex flex-col justify-between gap-2">
+                        <div className="space-y-1">
+                          <div className="flex items-start justify-between gap-2">
+                            <h3 className="text-sm font-semibold text-slate-100 leading-snug">
+                              {item.title}
+                              {item.year && (
+                                <span className="ml-1.5 font-mono font-normal text-xs text-slate-400 tabular-nums">
+                                  ({item.year})
+                                </span>
+                              )}
+                            </h3>
+                          </div>
+
+                          <p className="text-xs text-slate-400 truncate">
+                            {metaParts.join(' · ')}
+                          </p>
+
+                          {item.performers.length > 0 && (
+                            <p className="text-xs text-slate-300 truncate">
+                              {item.performers.join(', ')}
+                            </p>
+                          )}
+
+                          <p className="text-xs text-slate-400 line-clamp-2 leading-relaxed">
+                            {item.overview || 'No description available.'}
+                          </p>
+                        </div>
+
+                        {/* Footer Action Row */}
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                          {item.in_library ? (
+                            item.has_file ? (
+                              <>
+                                <div className="min-w-0 space-y-0.5">
+                                  <div className="text-xs flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                                    <span className="text-emerald-400 font-medium">
+                                      In Library · Downloaded
+                                    </span>
+                                    {item.cutoff_met !== null && (
+                                      <>
+                                        <span className="text-slate-600">·</span>
+                                        <span
+                                          className={
+                                            item.cutoff_met
+                                              ? 'text-slate-400'
+                                              : 'text-amber-400 font-medium'
+                                          }
+                                        >
+                                          {item.cutoff_met ? 'Cutoff Met' : 'Below Cutoff'}
+                                        </span>
+                                      </>
+                                    )}
+                                    <span className="text-slate-600">·</span>
+                                    <span className="text-slate-400">
+                                      {item.monitored ? 'Monitored' : 'Unmonitored'}
+                                    </span>
+                                  </div>
+                                  {fileStatsLine && (
+                                    <p className="text-[11px] font-mono tabular-nums text-slate-400 truncate">
+                                      {fileStatsLine}
+                                    </p>
+                                  )}
+                                </div>
+
+                                <button
+                                  type="button"
+                                  onClick={() => void handleLibraryWhisparrSearch(item, true)}
+                                  disabled={isTriggeringSearch || !item.library_id}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#172030] border border-[#2b3952] text-xs font-medium text-slate-200 hover:bg-[#1e2a3f] disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+                                >
+                                  {isTriggeringSearch ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <ArrowUpCircle className="w-3.5 h-3.5 text-slate-400" />
+                                  )}
+                                  <span>Upgrade</span>
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <div className="text-xs flex flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0">
+                                  <span className="text-amber-400 font-medium">
+                                    In Library · Missing
+                                  </span>
+                                  <span className="text-slate-600">·</span>
+                                  <span className="text-slate-400">
+                                    {item.monitored ? 'Monitored' : 'Unmonitored'}
+                                  </span>
+                                </div>
+
+                                <button
+                                  type="button"
+                                  onClick={() => void handleLibraryWhisparrSearch(item, false)}
+                                  disabled={isTriggeringSearch || !item.library_id}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#172030] border border-[#2b3952] text-xs font-medium text-slate-100 hover:bg-[#1e2a3f] disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+                                >
+                                  {isTriggeringSearch ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Search className="w-3.5 h-3.5 text-sky-400" />
+                                  )}
+                                  <span>Search Now</span>
+                                </button>
+                              </>
+                            )
+                          ) : (
+                            <>
+                              <span
+                                className="text-[11px] font-mono tabular-nums text-slate-500 truncate"
+                                title={item.foreign_id}
+                              >
+                                {item.stash_id
+                                  ? `Stash ${shortId}`
+                                  : item.tmdb_id
+                                    ? `TMDB ${item.tmdb_id}`
+                                    : `ID ${shortId}`}
+                              </span>
+
+                              <div className="flex items-center gap-2 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenWhisparrOverride(item)}
+                                  disabled={isAdding || optionsLoading}
+                                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                                    isOverrideOpen
+                                      ? 'bg-[#1c283d] border-sky-500/50 text-sky-300'
+                                      : 'bg-[#172030] border-[#2b3952] text-slate-300 hover:bg-[#1e2a3f] hover:text-slate-100'
+                                  }`}
+                                >
+                                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                                  <span>Options</span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    draftDefaults &&
+                                    void submitAddWhisparrItem(item, draftDefaults)
+                                  }
+                                  disabled={isAdding || !canQuickAdd}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-sky-500 text-slate-950 text-xs font-semibold hover:bg-sky-400 disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+                                >
+                                  {isAdding ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Plus className="w-3.5 h-3.5" />
+                                  )}
+                                  <span>Quick Add</span>
+                                </button>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Inline Card Feedback */}
+                    {notice && (
+                      <div
+                        className={`border-t border-[#1f293b] pt-2.5 text-xs flex items-center gap-1.5 ${
+                          notice.tone === 'success' ? 'text-emerald-400' : 'text-rose-400'
+                        }`}
+                      >
+                        {notice.tone === 'success' && <Check className="w-3.5 h-3.5 shrink-0" />}
+                        <span>{notice.text}</span>
+                      </div>
+                    )}
+
+                    {/* Inline Per-Item Override Panel */}
+                    {isOverrideOpen && overrideForm && (
+                      <div className="border-t border-[#1f293b] pt-3 space-y-3">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div className="space-y-1">
+                            <label
+                              htmlFor={`override-whisparr-folder-${key}`}
+                              className="block text-[11px] font-medium text-slate-400"
+                            >
+                              Root Folder
+                            </label>
+                            <select
+                              id={`override-whisparr-folder-${key}`}
+                              value={overrideForm.root_folder_path}
+                              onChange={(e) =>
+                                setOverrideForm((prev) =>
+                                  prev ? { ...prev, root_folder_path: e.target.value } : prev,
+                                )
+                              }
+                              className="w-full h-8 px-2 rounded-md bg-[#0b1019] border border-[#28354d] text-xs text-slate-100 font-mono focus:outline-none focus:border-sky-400/70"
+                            >
+                              {rootFolders.map((folder) => (
+                                <option key={folder.id} value={folder.path}>
+                                  {folder.path}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="space-y-1">
+                            <label
+                              htmlFor={`override-whisparr-profile-${key}`}
+                              className="block text-[11px] font-medium text-slate-400"
+                            >
+                              Quality Profile
+                            </label>
+                            <select
+                              id={`override-whisparr-profile-${key}`}
+                              value={overrideForm.quality_profile_id}
+                              onChange={(e) =>
+                                setOverrideForm((prev) =>
+                                  prev
+                                    ? { ...prev, quality_profile_id: Number(e.target.value) }
+                                    : prev,
+                                )
+                              }
+                              className="w-full h-8 px-2 rounded-md bg-[#0b1019] border border-[#28354d] text-xs text-slate-100 focus:outline-none focus:border-sky-400/70"
+                            >
+                              {qualityProfiles.map((profile) => (
+                                <option key={profile.id} value={profile.id}>
+                                  {profile.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex flex-wrap items-center gap-4">
+                            <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={overrideForm.monitored}
+                                onChange={(e) =>
+                                  setOverrideForm((prev) =>
+                                    prev ? { ...prev, monitored: e.target.checked } : prev,
+                                  )
+                                }
+                                className="rounded border-[#28354d] bg-[#0b1019] text-sky-500 focus:ring-sky-500/40"
+                              />
+                              <span>Monitored</span>
+                            </label>
+
+                            <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={overrideForm.search_on_add}
+                                onChange={(e) =>
+                                  setOverrideForm((prev) =>
+                                    prev ? { ...prev, search_on_add: e.target.checked } : prev,
+                                  )
+                                }
+                                className="rounded border-[#28354d] bg-[#0b1019] text-sky-500 focus:ring-sky-500/40"
+                              />
+                              <span>Search on add</span>
+                            </label>
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setOverrideItemKey(null);
+                                setOverrideForm(null);
+                              }}
+                              className="px-2.5 py-1.5 rounded-md text-xs text-slate-400 hover:text-slate-100 whitespace-nowrap"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              disabled={
+                                isAdding ||
+                                !overrideForm.root_folder_path.trim() ||
+                                overrideForm.quality_profile_id <= 0
+                              }
+                              onClick={() => void submitAddWhisparrItem(item, overrideForm)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-sky-500 text-slate-950 text-xs font-semibold hover:bg-sky-400 disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+                            >
+                              {isAdding ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Plus className="w-3.5 h-3.5" />
+                              )}
+                              <span>
+                                {overrideForm.search_on_add ? 'Add & Search' : `Add ${typeLabel}`}
+                              </span>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Music (Lidarr) Results Grid */}
+          {!searching && scope === 'music' && musicResults.length > 0 && (
+            <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+              {musicResults.map((item) => {
+                const key = `${item.item_type}:${item.foreign_id}`;
+                const posterBroken = Boolean(brokenPosters[key]);
+                const showPoster = Boolean(item.poster_url) && !posterBroken;
+                const isAdding = Boolean(busyAdds[key]);
+                const isTriggeringSearch = Boolean(busySearches[key]);
+                const notice = cardNotices[key];
+                const isOverrideOpen = overrideItemKey === key && !item.in_library;
+                const isArtist = item.item_type === 'artist';
+                const typeLabel = isArtist ? 'Artist' : (item.album_type ?? 'Album');
+                const formattedStatus = formatMediaStatus(item.status);
+                const formattedSize = formatBytes(item.size_on_disk_bytes);
+
+                const trackSummary =
+                  item.in_library && (item.track_count > 0 || item.track_file_count > 0)
+                    ? item.track_count > 0
+                      ? `${item.track_file_count}/${item.track_count} tracks`
+                      : `${item.track_file_count} tracks`
+                    : null;
+                const albumSummary =
+                  isArtist && item.in_library && item.album_count > 0
+                    ? `${item.album_count} ${item.album_count === 1 ? 'album' : 'albums'}`
+                    : null;
+
+                const metaParts: string[] = [];
+                metaParts.push(typeLabel);
+                if (item.year) metaParts.push(String(item.year));
+                if (isArtist && formattedStatus) metaParts.push(formattedStatus);
+                if (item.disambiguation) metaParts.push(item.disambiguation);
+                if (item.rating !== null) metaParts.push(`★ ${item.rating.toFixed(1)}`);
+                if (item.genres.length > 0) metaParts.push(item.genres.slice(0, 2).join(', '));
+
+                return (
+                  <article
+                    key={key}
+                    className="rounded-lg bg-[#111722] border border-[#1f293b] p-4 flex flex-col gap-3"
+                  >
+                    <div className="flex gap-4">
+                      {/* Cover / Artist Artwork */}
+                      <div className="w-[88px] h-[88px] rounded-md bg-[#0b1019] border border-[#1f293b] overflow-hidden shrink-0 flex items-center justify-center">
+                        {showPoster && item.poster_url ? (
+                          <img
+                            src={item.poster_url}
+                            alt={`${item.title} artwork`}
+                            referrerPolicy="no-referrer"
+                            loading="lazy"
+                            onError={() =>
+                              setBrokenPosters((prev) => ({ ...prev, [key]: true }))
+                            }
+                            className="w-full h-full object-cover"
+                          />
+                        ) : isArtist ? (
+                          <Music className="w-7 h-7 text-slate-600" />
+                        ) : (
+                          <Disc3 className="w-7 h-7 text-slate-600" />
+                        )}
+                      </div>
+
+                      {/* Details & Actions */}
+                      <div className="flex-1 min-w-0 flex flex-col justify-between gap-2">
+                        <div className="space-y-1">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <h3 className="text-sm font-semibold text-slate-100 leading-snug">
+                                {item.title}
+                              </h3>
+                              {item.artist_name && (
+                                <p className="text-xs text-emerald-300/90 truncate">
+                                  {item.artist_name}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+
+                          {metaParts.length > 0 && (
+                            <p className="text-xs text-slate-400 font-mono tabular-nums truncate">
+                              {metaParts.join(' · ')}
+                            </p>
+                          )}
+
+                          {item.overview && (
+                            <p className="text-xs text-slate-400 leading-relaxed line-clamp-2 pt-0.5">
+                              {item.overview}
+                            </p>
+                          )}
+                        </div>
+
+                        {/* Status + Actions Row */}
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                          {item.in_library ? (
+                            <div className="space-y-0.5 text-xs">
+                              {item.has_file ? (
+                                <>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="font-medium text-emerald-400">
+                                      In Library
+                                    </span>
+                                    <span className="text-slate-600">·</span>
+                                    <span className="font-medium text-emerald-300">
+                                      Downloaded
+                                    </span>
+                                    {!item.monitored && (
+                                      <>
+                                        <span className="text-slate-600">·</span>
+                                        <span className="text-slate-400">Unmonitored</span>
+                                      </>
+                                    )}
+                                  </div>
+                                  {(albumSummary || trackSummary || formattedSize) && (
+                                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400 font-mono tabular-nums">
+                                      {albumSummary && <span>{albumSummary}</span>}
+                                      {albumSummary && (trackSummary || formattedSize) && (
+                                        <span className="text-slate-600">·</span>
+                                      )}
+                                      {trackSummary && <span>{trackSummary}</span>}
+                                      {trackSummary && formattedSize && (
+                                        <span className="text-slate-600">·</span>
+                                      )}
+                                      {formattedSize && <span>{formattedSize}</span>}
+                                    </div>
+                                  )}
+                                </>
+                              ) : (
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-medium text-amber-400">
+                                    In Library
+                                  </span>
+                                  <span className="text-slate-600">·</span>
+                                  <span className="text-amber-300/90">Missing</span>
+                                  <span className="text-slate-600">·</span>
+                                  <span className="text-slate-400">
+                                    {item.monitored ? 'Monitored' : 'Unmonitored'}
+                                  </span>
+                                  {albumSummary && (
+                                    <>
+                                      <span className="text-slate-600">·</span>
+                                      <span className="font-mono tabular-nums text-slate-400">
+                                        {albumSummary}
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-xs text-slate-500">Not in library</span>
+                          )}
+
+                          <div className="flex items-center gap-2 shrink-0 ml-auto">
+                            {item.in_library ? (
+                              item.has_file ? (
+                                <button
+                                  type="button"
+                                  disabled={isTriggeringSearch || !item.library_id}
+                                  onClick={() => void handleLibraryMusicSearch(item, true)}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#172133] border border-emerald-500/40 text-emerald-300 text-xs font-medium hover:bg-[#1e2c44] disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+                                >
+                                  {isTriggeringSearch ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <ArrowUpCircle className="w-3.5 h-3.5" />
+                                  )}
+                                  <span>Upgrade</span>
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={isTriggeringSearch || !item.library_id}
+                                  onClick={() => void handleLibraryMusicSearch(item, false)}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#172133] border border-sky-500/40 text-sky-300 text-xs font-medium hover:bg-[#1e2c44] disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+                                >
+                                  {isTriggeringSearch ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Search className="w-3.5 h-3.5" />
+                                  )}
+                                  <span>Search Now</span>
+                                </button>
+                              )
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={isAdding || optionsLoading}
+                                  onClick={() => handleOpenMusicOverride(item)}
+                                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-medium border transition-colors whitespace-nowrap shrink-0 ${
+                                    isOverrideOpen
+                                      ? 'bg-[#192334] border-emerald-500/50 text-emerald-300'
+                                      : 'bg-[#0d131e] border-[#253147] text-slate-300 hover:border-[#344563] hover:text-slate-100'
+                                  }`}
+                                >
+                                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                                  <span>Options</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isAdding || !canQuickAdd}
+                                  onClick={() =>
+                                    draftDefaults && void submitAddMusicItem(item, draftDefaults)
+                                  }
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-emerald-500 text-slate-950 text-xs font-semibold hover:bg-emerald-400 disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+                                >
+                                  {isAdding ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Plus className="w-3.5 h-3.5" />
+                                  )}
+                                  <span>
+                                    {draftDefaults?.search_on_add ? 'Quick Add' : 'Add'}
+                                  </span>
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Inline Notice */}
+                    {notice && (
+                      <div
+                        className={`text-xs pt-2 border-t border-[#1f293b] ${
+                          notice.tone === 'success' ? 'text-emerald-400' : 'text-rose-400'
+                        }`}
+                      >
+                        {notice.text}
+                      </div>
+                    )}
+
+                    {/* Per-Item Override Panel */}
+                    {isOverrideOpen && overrideForm && (
+                      <div className="border-t border-[#1f293b] pt-3 space-y-3">
+                        <div
+                          className={`grid grid-cols-1 sm:grid-cols-2 gap-2.5 ${
+                            isArtist
+                              ? metadataProfiles.length > 0
+                                ? 'lg:grid-cols-4'
+                                : 'lg:grid-cols-3'
+                              : metadataProfiles.length > 0
+                                ? 'lg:grid-cols-3'
+                                : 'lg:grid-cols-2'
+                          }`}
+                        >
+                          <div className="space-y-1">
+                            <label
+                              htmlFor={`override-music-folder-${key}`}
+                              className="block text-[11px] font-medium text-slate-400"
+                            >
+                              Root Folder
+                            </label>
+                            <select
+                              id={`override-music-folder-${key}`}
+                              value={overrideForm.root_folder_path}
+                              onChange={(e) =>
+                                setOverrideForm((prev) =>
+                                  prev ? { ...prev, root_folder_path: e.target.value } : prev,
+                                )
+                              }
+                              className="w-full h-8 px-2 rounded-md bg-[#0b1019] border border-[#28354d] text-xs text-slate-100 font-mono focus:outline-none focus:border-emerald-400/70"
+                            >
+                              {rootFolders.map((folder) => (
+                                <option key={folder.id} value={folder.path}>
+                                  {folder.path}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="space-y-1">
+                            <label
+                              htmlFor={`override-music-profile-${key}`}
+                              className="block text-[11px] font-medium text-slate-400"
+                            >
+                              Quality Profile
+                            </label>
+                            <select
+                              id={`override-music-profile-${key}`}
+                              value={overrideForm.quality_profile_id}
+                              onChange={(e) =>
+                                setOverrideForm((prev) =>
+                                  prev
+                                    ? { ...prev, quality_profile_id: Number(e.target.value) }
+                                    : prev,
+                                )
+                              }
+                              className="w-full h-8 px-2 rounded-md bg-[#0b1019] border border-[#28354d] text-xs text-slate-100 focus:outline-none focus:border-emerald-400/70"
+                            >
+                              {qualityProfiles.map((profile) => (
+                                <option key={profile.id} value={profile.id}>
+                                  {profile.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          {metadataProfiles.length > 0 && (
+                            <div className="space-y-1">
+                              <label
+                                htmlFor={`override-music-metadata-${key}`}
+                                className="block text-[11px] font-medium text-slate-400"
+                              >
+                                Metadata Profile
+                              </label>
+                              <select
+                                id={`override-music-metadata-${key}`}
+                                value={overrideForm.lidarr_metadata_profile_id}
+                                onChange={(e) =>
+                                  setOverrideForm((prev) =>
+                                    prev
+                                      ? {
+                                          ...prev,
+                                          lidarr_metadata_profile_id: Number(e.target.value),
+                                        }
+                                      : prev,
+                                  )
+                                }
+                                className="w-full h-8 px-2 rounded-md bg-[#0b1019] border border-[#28354d] text-xs text-slate-100 focus:outline-none focus:border-emerald-400/70"
+                              >
+                                {metadataProfiles.map((profile) => (
+                                  <option key={profile.id} value={profile.id}>
+                                    {profile.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+
+                          {isArtist && (
+                            <div className="space-y-1">
+                              <label
+                                htmlFor={`override-music-monitor-${key}`}
+                                className="block text-[11px] font-medium text-slate-400"
+                              >
+                                Monitor Albums
+                              </label>
+                              <select
+                                id={`override-music-monitor-${key}`}
+                                value={overrideForm.lidarr_monitor}
+                                onChange={(e) =>
+                                  setOverrideForm((prev) =>
+                                    prev
+                                      ? {
+                                          ...prev,
+                                          lidarr_monitor: e.target.value as LidarrMonitorOption,
+                                        }
+                                      : prev,
+                                  )
+                                }
+                                className="w-full h-8 px-2 rounded-md bg-[#0b1019] border border-[#28354d] text-xs text-slate-100 focus:outline-none focus:border-emerald-400/70"
+                              >
+                                {LIDARR_MONITOR_CHOICES.map((opt) => (
+                                  <option key={opt.value} value={opt.value}>
+                                    {opt.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex flex-wrap items-center gap-4">
+                            <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={overrideForm.monitored}
+                                onChange={(e) =>
+                                  setOverrideForm((prev) =>
+                                    prev ? { ...prev, monitored: e.target.checked } : prev,
+                                  )
+                                }
+                                className="rounded border-[#28354d] bg-[#0b1019] text-emerald-500 focus:ring-emerald-500/40"
+                              />
+                              <span>Monitored</span>
+                            </label>
+
+                            <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={overrideForm.search_on_add}
+                                onChange={(e) =>
+                                  setOverrideForm((prev) =>
+                                    prev ? { ...prev, search_on_add: e.target.checked } : prev,
+                                  )
+                                }
+                                className="rounded border-[#28354d] bg-[#0b1019] text-emerald-500 focus:ring-emerald-500/40"
+                              />
+                              <span>Search on add</span>
+                            </label>
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setOverrideItemKey(null);
+                                setOverrideForm(null);
+                              }}
+                              className="px-2.5 py-1.5 rounded-md text-xs text-slate-400 hover:text-slate-100 whitespace-nowrap"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              disabled={
+                                isAdding ||
+                                !overrideForm.root_folder_path.trim() ||
+                                overrideForm.quality_profile_id <= 0
+                              }
+                              onClick={() => void submitAddMusicItem(item, overrideForm)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-emerald-500 text-slate-950 text-xs font-semibold hover:bg-emerald-400 disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+                            >
+                              {isAdding ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Plus className="w-3.5 h-3.5" />
+                              )}
+                              <span>
+                                {overrideForm.search_on_add
+                                  ? 'Add & Search'
+                                  : isArtist
+                                    ? 'Add Artist'
+                                    : 'Add Album'}
                               </span>
                             </button>
                           </div>

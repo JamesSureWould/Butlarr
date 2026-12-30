@@ -6,19 +6,26 @@ import type {
   AddBookRequestInput,
   AddedBookResult,
   AddedMovieResult,
+  AddedMusicResult,
   AddedSeriesResult,
+  AddedWhisparrResult,
   AddMovieRequestInput,
+  AddMusicRequestInput,
   AddSeriesRequestInput,
+  AddWhisparrRequestInput,
   ApiVersion,
   AppType,
   BookLookupItem,
   ChaptarrMediaFormat,
   CommandResult,
   InstanceRecord,
+  LidarrItemType,
+  LidarrLookupTypeFilter,
   MediaItem,
   MediaType,
   MetadataProfileOption,
   MovieLookupItem,
+  MusicLookupItem,
   QualityProfileOption,
   QueueStatus,
   RootFolderOption,
@@ -28,6 +35,9 @@ import type {
   SonarrSearchMode,
   SonarrSeriesType,
   SystemInfo,
+  WhisparrItemType,
+  WhisparrLookupItem,
+  WhisparrLookupTypeFilter,
   WhisparrMode,
 } from './types.ts';
 
@@ -931,7 +941,7 @@ export class RadarrClient extends BaseArrClient {
     return profiles;
   }
 
-  private sanitizeHttpUrl(raw: unknown): string | null {
+  protected sanitizeHttpUrl(raw: unknown): string | null {
     if (typeof raw !== 'string') return null;
     const trimmed = raw.trim();
     if (!trimmed) return null;
@@ -981,7 +991,7 @@ export class RadarrClient extends BaseArrClient {
     return null;
   }
 
-  private extractMovieFileInfo(movie: Record<string, unknown>): {
+  protected extractMovieFileInfo(movie: Record<string, unknown>): {
     hasFile: boolean;
     fileQuality: string | null;
     sizeOnDiskBytes: number | null;
@@ -1033,7 +1043,7 @@ export class RadarrClient extends BaseArrClient {
     };
   }
 
-  private async getMovieById(movieId: number): Promise<Record<string, unknown> | null> {
+  protected async getMovieById(movieId: number): Promise<Record<string, unknown> | null> {
     const data = await this.requestJson('GET', `/movie/${movieId}`);
     if (!data || typeof data !== 'object' || Array.isArray(data)) {
       return null;
@@ -2474,6 +2484,787 @@ export class LidarrClient extends BaseArrClient {
     }
     return this.postCommand({ name: 'AlbumSearch', albumIds: [item.rawId] });
   }
+
+  async triggerMusicSearchById(
+    itemId: number,
+    itemType: LidarrItemType,
+  ): Promise<CommandResult> {
+    if (!Number.isSafeInteger(itemId) || itemId <= 0) {
+      throw new ArrApiError('Invalid ID for Lidarr search command', 400, '/command');
+    }
+    if (itemType === 'artist') {
+      return this.postCommand({ name: 'ArtistSearch', artistId: itemId });
+    }
+    return this.postCommand({ name: 'AlbumSearch', albumIds: [itemId] });
+  }
+
+  async getRootFolders(): Promise<RootFolderOption[]> {
+    const data = await this.requestJson('GET', '/rootfolder');
+    if (!Array.isArray(data)) {
+      throw new ArrApiError(
+        'Expected root folder list from Lidarr /rootfolder',
+        null,
+        '/rootfolder',
+      );
+    }
+    const folders: RootFolderOption[] = [];
+    for (const raw of data) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const obj = raw as Record<string, unknown>;
+      const id = typeof obj.id === 'number' ? obj.id : folders.length + 1;
+      const folderPath = typeof obj.path === 'string' ? obj.path.trim() : '';
+      if (!folderPath) continue;
+      const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : null;
+      folders.push({
+        id,
+        name,
+        path: folderPath,
+        free_space_bytes:
+          typeof obj.freeSpace === 'number' && Number.isFinite(obj.freeSpace)
+            ? obj.freeSpace
+            : null,
+        accessible: obj.accessible !== false,
+      });
+    }
+    return folders;
+  }
+
+  async getQualityProfileOptions(): Promise<QualityProfileOption[]> {
+    const data = await this.requestJson('GET', '/qualityprofile');
+    if (!Array.isArray(data)) {
+      throw new ArrApiError(
+        'Expected profile list from Lidarr /qualityprofile',
+        null,
+        '/qualityprofile',
+      );
+    }
+    const profiles: QualityProfileOption[] = [];
+    for (const raw of data) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const obj = raw as Record<string, unknown>;
+      if (typeof obj.id !== 'number') continue;
+      const name =
+        typeof obj.name === 'string' && obj.name.trim()
+          ? obj.name.trim()
+          : `Profile #${obj.id}`;
+      profiles.push({ id: obj.id, name });
+    }
+    return profiles;
+  }
+
+  async getMetadataProfileOptions(): Promise<MetadataProfileOption[]> {
+    const data = await this.requestJson('GET', '/metadataprofile');
+    if (!Array.isArray(data)) {
+      return [];
+    }
+    const profiles: MetadataProfileOption[] = [];
+    for (const raw of data) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const obj = raw as Record<string, unknown>;
+      if (typeof obj.id !== 'number') continue;
+      const name =
+        typeof obj.name === 'string' && obj.name.trim()
+          ? obj.name.trim()
+          : `Metadata #${obj.id}`;
+      profiles.push({ id: obj.id, name });
+    }
+    return profiles;
+  }
+
+  private sanitizeHttpUrl(raw: unknown): string | null {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return null;
+      }
+      return parsed.toString();
+    } catch {
+      return null;
+    }
+  }
+
+  private cleanOverviewText(raw: unknown): string | null {
+    if (typeof raw !== 'string') return null;
+    const cleaned = raw
+      .replace(/<[^>]*>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return cleaned || null;
+  }
+
+  private extractCoverUrl(record: Record<string, unknown>): string | null {
+    const direct =
+      this.sanitizeHttpUrl(record.remoteCover) ?? this.sanitizeHttpUrl(record.remotePoster);
+    if (direct) return direct;
+
+    const images = record.images;
+    if (!Array.isArray(images)) return null;
+
+    const preferredTypes = ['cover', 'poster', 'fanart', 'banner'];
+    for (const targetType of preferredTypes) {
+      for (const rawImg of images) {
+        if (!rawImg || typeof rawImg !== 'object' || Array.isArray(rawImg)) continue;
+        const img = rawImg as Record<string, unknown>;
+        const coverType =
+          typeof img.coverType === 'string' ? img.coverType.toLowerCase() : '';
+        if (coverType === targetType) {
+          const url = this.sanitizeHttpUrl(img.remoteUrl) ?? this.sanitizeHttpUrl(img.url);
+          if (url) return url;
+        }
+      }
+    }
+
+    for (const rawImg of images) {
+      if (!rawImg || typeof rawImg !== 'object' || Array.isArray(rawImg)) continue;
+      const img = rawImg as Record<string, unknown>;
+      const url = this.sanitizeHttpUrl(img.remoteUrl) ?? this.sanitizeHttpUrl(img.url);
+      if (url) return url;
+    }
+    return null;
+  }
+
+  private extractRating(record: Record<string, unknown>): number | null {
+    const ratings = record.ratings;
+    if (!ratings || typeof ratings !== 'object' || Array.isArray(ratings)) return null;
+    const val = (ratings as Record<string, unknown>).value;
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+      return Math.round(val * 10) / 10;
+    }
+    return null;
+  }
+
+  private extractMusicStats(record: Record<string, unknown>): {
+    albumCount: number;
+    trackFileCount: number;
+    trackCount: number;
+    totalTrackCount: number;
+    sizeOnDiskBytes: number | null;
+    hasFile: boolean;
+  } {
+    const stats =
+      record.statistics && typeof record.statistics === 'object' && !Array.isArray(record.statistics)
+        ? (record.statistics as Record<string, unknown>)
+        : null;
+
+    const toCount = (val: unknown): number =>
+      typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.round(val) : 0;
+
+    const albumCount = toCount(stats?.albumCount ?? record.albumCount);
+    const trackFileCount = toCount(stats?.trackFileCount ?? record.trackFileCount);
+    const trackCount = toCount(stats?.trackCount ?? record.trackCount);
+    const totalTrackCount = Math.max(
+      trackCount,
+      toCount(stats?.totalTrackCount ?? record.totalTrackCount),
+    );
+    const rawSize = stats?.sizeOnDisk ?? record.sizeOnDisk;
+    const sizeOnDiskBytes =
+      typeof rawSize === 'number' && Number.isFinite(rawSize) && rawSize > 0 ? rawSize : null;
+    const hasFile = trackFileCount > 0 || (sizeOnDiskBytes !== null && sizeOnDiskBytes > 0);
+
+    return {
+      albumCount,
+      trackFileCount,
+      trackCount,
+      totalTrackCount,
+      sizeOnDiskBytes,
+      hasFile,
+    };
+  }
+
+  private async getArtistById(artistId: number): Promise<Record<string, unknown> | null> {
+    const data = await this.requestJson('GET', `/artist/${artistId}`);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return null;
+    }
+    return data as Record<string, unknown>;
+  }
+
+  private async getAlbumById(albumId: number): Promise<Record<string, unknown> | null> {
+    const data = await this.requestJson('GET', `/album/${albumId}`);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return null;
+    }
+    return data as Record<string, unknown>;
+  }
+
+  private mapArtistLookupItem(artist: Record<string, unknown>): MusicLookupItem | null {
+    const rawForeignId = artist.foreignArtistId;
+    const foreignId =
+      typeof rawForeignId === 'string' && rawForeignId.trim() ? rawForeignId.trim() : '';
+    if (!foreignId) return null;
+
+    const title =
+      typeof artist.artistName === 'string' && artist.artistName.trim()
+        ? artist.artistName.trim()
+        : `Artist ${foreignId}`;
+    const disambiguation =
+      typeof artist.disambiguation === 'string' && artist.disambiguation.trim()
+        ? artist.disambiguation.trim()
+        : null;
+    const artistType =
+      typeof artist.artistType === 'string' && artist.artistType.trim()
+        ? artist.artistType.trim()
+        : null;
+    const status =
+      typeof artist.status === 'string' && artist.status.trim() ? artist.status.trim() : null;
+    const genres = Array.isArray(artist.genres)
+      ? artist.genres
+          .filter((g): g is string => typeof g === 'string' && g.trim().length > 0)
+          .map((g) => g.trim())
+          .slice(0, 4)
+      : [];
+
+    const libraryId = typeof artist.id === 'number' && artist.id > 0 ? artist.id : null;
+    const stats = this.extractMusicStats(artist);
+
+    return {
+      foreign_id: foreignId,
+      item_type: 'artist',
+      title,
+      artist_name: null,
+      foreign_artist_id: foreignId,
+      album_type: artistType,
+      disambiguation,
+      year: null,
+      release_date: null,
+      overview: this.cleanOverviewText(artist.overview),
+      genres,
+      status,
+      rating: this.extractRating(artist),
+      poster_url: this.extractCoverUrl(artist),
+      in_library: libraryId !== null,
+      library_id: libraryId,
+      library_artist_id: libraryId,
+      monitored: artist.monitored === true,
+      quality_profile_id:
+        typeof artist.qualityProfileId === 'number' && artist.qualityProfileId > 0
+          ? artist.qualityProfileId
+          : null,
+      metadata_profile_id:
+        typeof artist.metadataProfileId === 'number' && artist.metadataProfileId > 0
+          ? artist.metadataProfileId
+          : null,
+      has_file: stats.hasFile,
+      album_count: stats.albumCount,
+      track_file_count: stats.trackFileCount,
+      track_count: stats.trackCount,
+      total_track_count: stats.totalTrackCount,
+      size_on_disk_bytes: stats.sizeOnDiskBytes,
+    };
+  }
+
+  private mapAlbumLookupItem(album: Record<string, unknown>): MusicLookupItem | null {
+    const rawForeignId = album.foreignAlbumId;
+    const foreignId =
+      typeof rawForeignId === 'string' && rawForeignId.trim() ? rawForeignId.trim() : '';
+    if (!foreignId) return null;
+
+    const title =
+      typeof album.title === 'string' && album.title.trim()
+        ? album.title.trim()
+        : `Album ${foreignId}`;
+    const disambiguation =
+      typeof album.disambiguation === 'string' && album.disambiguation.trim()
+        ? album.disambiguation.trim()
+        : null;
+    const albumType =
+      typeof album.albumType === 'string' && album.albumType.trim()
+        ? album.albumType.trim()
+        : null;
+
+    const artistObj =
+      album.artist && typeof album.artist === 'object' && !Array.isArray(album.artist)
+        ? (album.artist as Record<string, unknown>)
+        : null;
+    const artistName =
+      typeof artistObj?.artistName === 'string' && artistObj.artistName.trim()
+        ? artistObj.artistName.trim()
+        : null;
+    const foreignArtistId =
+      typeof artistObj?.foreignArtistId === 'string' && artistObj.foreignArtistId.trim()
+        ? artistObj.foreignArtistId.trim()
+        : null;
+    const libraryArtistId =
+      typeof artistObj?.id === 'number' && artistObj.id > 0
+        ? artistObj.id
+        : typeof album.artistId === 'number' && album.artistId > 0
+          ? album.artistId
+          : null;
+
+    const releaseDate =
+      typeof album.releaseDate === 'string' && album.releaseDate.trim()
+        ? album.releaseDate.trim()
+        : null;
+    let year: number | null = null;
+    if (releaseDate) {
+      const parsedMs = Date.parse(releaseDate);
+      if (!Number.isNaN(parsedMs)) {
+        const y = new Date(parsedMs).getUTCFullYear();
+        if (y >= 1000 && y <= 2200) year = y;
+      }
+    }
+
+    const genres = Array.isArray(album.genres)
+      ? album.genres
+          .filter((g): g is string => typeof g === 'string' && g.trim().length > 0)
+          .map((g) => g.trim())
+          .slice(0, 4)
+      : [];
+
+    const libraryId = typeof album.id === 'number' && album.id > 0 ? album.id : null;
+    const stats = this.extractMusicStats(album);
+
+    return {
+      foreign_id: foreignId,
+      item_type: 'album',
+      title,
+      artist_name: artistName,
+      foreign_artist_id: foreignArtistId,
+      album_type: albumType,
+      disambiguation,
+      year,
+      release_date: releaseDate,
+      overview: this.cleanOverviewText(album.overview),
+      genres,
+      status: null,
+      rating: this.extractRating(album),
+      poster_url: this.extractCoverUrl(album) ?? (artistObj ? this.extractCoverUrl(artistObj) : null),
+      in_library: libraryId !== null,
+      library_id: libraryId,
+      library_artist_id: libraryArtistId,
+      monitored: album.monitored === true,
+      quality_profile_id:
+        typeof artistObj?.qualityProfileId === 'number' && artistObj.qualityProfileId > 0
+          ? artistObj.qualityProfileId
+          : null,
+      metadata_profile_id:
+        typeof artistObj?.metadataProfileId === 'number' && artistObj.metadataProfileId > 0
+          ? artistObj.metadataProfileId
+          : null,
+      has_file: stats.hasFile,
+      album_count: 0,
+      track_file_count: stats.trackFileCount,
+      track_count: stats.trackCount,
+      total_track_count: stats.totalTrackCount,
+      size_on_disk_bytes: stats.sizeOnDiskBytes,
+    };
+  }
+
+  async lookupMusic(
+    term: string,
+    typeFilter: LidarrLookupTypeFilter = 'all',
+  ): Promise<MusicLookupItem[]> {
+    const trimmed = term.trim();
+    if (!trimmed) return [];
+
+    const fetchArtists = async (): Promise<MusicLookupItem[]> => {
+      const data = await this.requestJson('GET', '/artist/lookup', {
+        params: { term: trimmed },
+      });
+      if (!Array.isArray(data)) return [];
+      const seen = new Set<string>();
+      const out: MusicLookupItem[] = [];
+      for (const raw of data) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+        const mapped = this.mapArtistLookupItem(raw as Record<string, unknown>);
+        if (!mapped || seen.has(mapped.foreign_id)) continue;
+        seen.add(mapped.foreign_id);
+        out.push(mapped);
+      }
+      return out;
+    };
+
+    const fetchAlbums = async (): Promise<MusicLookupItem[]> => {
+      const data = await this.requestJson('GET', '/album/lookup', {
+        params: { term: trimmed },
+      });
+      if (!Array.isArray(data)) return [];
+      const seen = new Set<string>();
+      const out: MusicLookupItem[] = [];
+      for (const raw of data) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+        const mapped = this.mapAlbumLookupItem(raw as Record<string, unknown>);
+        if (!mapped || seen.has(mapped.foreign_id)) continue;
+        seen.add(mapped.foreign_id);
+        out.push(mapped);
+      }
+      return out;
+    };
+
+    let results: MusicLookupItem[] = [];
+    if (typeFilter === 'artist') {
+      results = (await fetchArtists()).slice(0, 25);
+    } else if (typeFilter === 'album') {
+      results = (await fetchAlbums()).slice(0, 25);
+    } else {
+      const [artistOutcome, albumOutcome] = await Promise.allSettled([
+        fetchArtists(),
+        fetchAlbums(),
+      ]);
+      if (artistOutcome.status === 'rejected' && albumOutcome.status === 'rejected') {
+        throw artistOutcome.reason;
+      }
+      const artists = artistOutcome.status === 'fulfilled' ? artistOutcome.value : [];
+      const albums = albumOutcome.status === 'fulfilled' ? albumOutcome.value : [];
+
+      // Interleave artists and albums so both appear prominently near the top
+      const maxLen = Math.max(artists.length, albums.length);
+      for (let i = 0; i < maxLen && results.length < 30; i += 1) {
+        if (i < artists.length) results.push(artists[i]);
+        if (i < albums.length && results.length < 30) results.push(albums[i]);
+      }
+    }
+
+    // Hydrate in-library items with fresh statistics from /artist/{id} and /album/{id}
+    const inLibraryItems = results.filter(
+      (item) => item.in_library && item.library_id !== null && item.library_id > 0,
+    );
+    if (inLibraryItems.length > 0) {
+      const batchSize = 6;
+      for (let i = 0; i < inLibraryItems.length; i += batchSize) {
+        const batch = inLibraryItems.slice(i, i + batchSize);
+        await Promise.all(
+          batch.map(async (item) => {
+            if (!item.library_id) return;
+            try {
+              const live =
+                item.item_type === 'artist'
+                  ? await this.getArtistById(item.library_id)
+                  : await this.getAlbumById(item.library_id);
+              if (!live) return;
+              const stats = this.extractMusicStats(live);
+              item.monitored = live.monitored === true;
+              item.has_file = stats.hasFile;
+              item.album_count = item.item_type === 'artist' ? stats.albumCount : item.album_count;
+              item.track_file_count = stats.trackFileCount;
+              item.track_count = stats.trackCount;
+              item.total_track_count = stats.totalTrackCount;
+              item.size_on_disk_bytes = stats.sizeOnDiskBytes;
+              if (typeof live.qualityProfileId === 'number' && live.qualityProfileId > 0) {
+                item.quality_profile_id = live.qualityProfileId;
+              }
+              if (typeof live.metadataProfileId === 'number' && live.metadataProfileId > 0) {
+                item.metadata_profile_id = live.metadataProfileId;
+              }
+            } catch {
+              // Keep lookup-provided values if hydration fails for one item
+            }
+          }),
+        );
+      }
+    }
+
+    return results;
+  }
+
+  private async findCanonicalArtist(
+    foreignArtistId: string,
+    lookupHint?: string,
+  ): Promise<Record<string, unknown> | null> {
+    const terms = [`lidarr:${foreignArtistId}`, foreignArtistId];
+    if (lookupHint && lookupHint.trim()) {
+      terms.push(lookupHint.trim());
+    }
+    for (const term of terms) {
+      try {
+        const data = await this.requestJson('GET', '/artist/lookup', {
+          params: { term },
+        });
+        if (!Array.isArray(data)) continue;
+        for (const raw of data) {
+          if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+          const obj = raw as Record<string, unknown>;
+          if (
+            typeof obj.foreignArtistId === 'string' &&
+            obj.foreignArtistId.trim().toLowerCase() === foreignArtistId.toLowerCase()
+          ) {
+            return obj;
+          }
+        }
+      } catch {
+        // Try next lookup term
+      }
+    }
+    return null;
+  }
+
+  private async findCanonicalAlbum(
+    foreignAlbumId: string,
+    lookupHint?: string,
+  ): Promise<Record<string, unknown> | null> {
+    const terms = [`lidarr:${foreignAlbumId}`, foreignAlbumId];
+    if (lookupHint && lookupHint.trim()) {
+      terms.push(lookupHint.trim());
+    }
+    for (const term of terms) {
+      try {
+        const data = await this.requestJson('GET', '/album/lookup', {
+          params: { term },
+        });
+        if (!Array.isArray(data)) continue;
+        for (const raw of data) {
+          if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+          const obj = raw as Record<string, unknown>;
+          if (
+            typeof obj.foreignAlbumId === 'string' &&
+            obj.foreignAlbumId.trim().toLowerCase() === foreignAlbumId.toLowerCase()
+          ) {
+            return obj;
+          }
+        }
+      } catch {
+        // Try next lookup term
+      }
+    }
+    return null;
+  }
+
+  async addMusicItem(input: AddMusicRequestInput): Promise<AddedMusicResult> {
+    const foreignId = input.foreign_id.trim();
+    if (!foreignId || foreignId.length > 128) {
+      throw new ArrApiError('A valid MusicBrainz foreign ID is required.', 400, '/artist');
+    }
+
+    const rootFolderClean = input.root_folder_path.trim();
+
+    if (input.item_type === 'artist') {
+      const lookedUp = await this.findCanonicalArtist(foreignId, input.lookup_hint);
+      if (!lookedUp) {
+        throw new ArrApiError(
+          `Could not find artist "${foreignId}" via Lidarr lookup.`,
+          404,
+          '/artist/lookup',
+        );
+      }
+      if (typeof lookedUp.id === 'number' && lookedUp.id > 0) {
+        throw new ArrApiError(
+          `"${String(lookedUp.artistName ?? foreignId)}" is already in your Lidarr library.`,
+          409,
+          '/artist',
+        );
+      }
+
+      const artistName =
+        typeof lookedUp.artistName === 'string' && lookedUp.artistName.trim()
+          ? lookedUp.artistName.trim()
+          : `Artist ${foreignId}`;
+
+      const payload: Record<string, unknown> = {
+        ...lookedUp,
+        artistName,
+        foreignArtistId: foreignId,
+        qualityProfileId: input.quality_profile_id,
+        metadataProfileId: input.metadata_profile_id,
+        rootFolderPath: rootFolderClean,
+        monitored: input.monitored,
+        monitorNewItems:
+          input.monitor === 'all' || input.monitor === 'future' ? 'all' : 'none',
+        addOptions: {
+          monitor: input.monitored ? input.monitor : 'none',
+          monitored: input.monitored,
+          searchForMissingAlbums: input.search_on_add,
+        },
+      };
+      delete payload.id;
+
+      const createdRaw = await this.requestJson('POST', '/artist', { body: payload });
+      if (!createdRaw || typeof createdRaw !== 'object' || Array.isArray(createdRaw)) {
+        throw new ArrApiError('Unexpected response when adding artist to Lidarr', null, '/artist');
+      }
+      const created = createdRaw as Record<string, unknown>;
+      const libraryId = typeof created.id === 'number' ? created.id : 0;
+      let finalMonitored = created.monitored === true;
+
+      if (input.monitored && libraryId > 0 && !finalMonitored) {
+        try {
+          const live = await this.getArtistById(libraryId);
+          if (live && live.monitored !== true) {
+            const updated = await this.requestJson('PUT', `/artist/${libraryId}`, {
+              body: { ...live, monitored: true },
+            });
+            if (updated && typeof updated === 'object' && !Array.isArray(updated)) {
+              finalMonitored = (updated as Record<string, unknown>).monitored === true;
+            }
+          } else if (live) {
+            finalMonitored = live.monitored === true;
+          }
+        } catch {
+          // Best-effort monitoring repair
+        }
+      }
+
+      return {
+        library_id: libraryId,
+        library_artist_id: libraryId > 0 ? libraryId : null,
+        foreign_id: foreignId,
+        item_type: 'artist',
+        title:
+          typeof created.artistName === 'string' && created.artistName.trim()
+            ? created.artistName.trim()
+            : artistName,
+        artist_name: null,
+        year: null,
+        monitored: finalMonitored,
+        search_triggered: input.search_on_add,
+      };
+    }
+
+    // Add specific Album via POST /album
+    const lookedUp = await this.findCanonicalAlbum(foreignId, input.lookup_hint);
+    if (!lookedUp) {
+      throw new ArrApiError(
+        `Could not find album "${foreignId}" via Lidarr lookup.`,
+        404,
+        '/album/lookup',
+      );
+    }
+    if (typeof lookedUp.id === 'number' && lookedUp.id > 0) {
+      throw new ArrApiError(
+        `"${String(lookedUp.title ?? foreignId)}" is already in your Lidarr library.`,
+        409,
+        '/album',
+      );
+    }
+
+    const albumTitle =
+      typeof lookedUp.title === 'string' && lookedUp.title.trim()
+        ? lookedUp.title.trim()
+        : `Album ${foreignId}`;
+
+    const existingArtistObj =
+      lookedUp.artist && typeof lookedUp.artist === 'object' && !Array.isArray(lookedUp.artist)
+        ? ({ ...(lookedUp.artist as Record<string, unknown>) } as Record<string, unknown>)
+        : {};
+    const artistAlreadyInLibrary =
+      typeof existingArtistObj.id === 'number' && existingArtistObj.id > 0;
+    const artistMonitored =
+      input.monitored || (artistAlreadyInLibrary && existingArtistObj.monitored === true);
+
+    const artistPayload: Record<string, unknown> = {
+      ...existingArtistObj,
+      qualityProfileId: input.quality_profile_id,
+      metadataProfileId: input.metadata_profile_id,
+      rootFolderPath: rootFolderClean,
+      monitored: artistMonitored,
+      monitorNewItems:
+        typeof existingArtistObj.monitorNewItems === 'string' && artistAlreadyInLibrary
+          ? existingArtistObj.monitorNewItems
+          : 'none',
+      addOptions: {
+        monitor: 'none',
+        albumsToMonitor: input.monitored ? [foreignId] : [],
+        monitored: artistMonitored,
+        searchForMissingAlbums: false,
+      },
+    };
+
+    const payload: Record<string, unknown> = {
+      ...lookedUp,
+      title: albumTitle,
+      foreignAlbumId: foreignId,
+      monitored: input.monitored,
+      anyReleaseOk: true,
+      artist: artistPayload,
+      addOptions: {
+        searchForNewAlbum: input.search_on_add,
+      },
+    };
+    delete payload.id;
+
+    const createdRaw = await this.requestJson('POST', '/album', { body: payload });
+    if (!createdRaw || typeof createdRaw !== 'object' || Array.isArray(createdRaw)) {
+      throw new ArrApiError('Unexpected response when adding album to Lidarr', null, '/album');
+    }
+    const created = createdRaw as Record<string, unknown>;
+    const libraryId = typeof created.id === 'number' ? created.id : 0;
+    let finalMonitored = created.monitored === true;
+    let repairedMonitoring = false;
+
+    if (input.monitored && libraryId > 0) {
+      try {
+        const live = (await this.getAlbumById(libraryId)) ?? created;
+        if (live.monitored !== true) {
+          repairedMonitoring = true;
+          try {
+            await this.requestJson('PUT', '/album/monitor', {
+              body: { albumIds: [libraryId], monitored: true },
+            });
+          } catch {
+            // Fall through to direct PUT /album/{id}
+          }
+          const afterMonitor = await this.getAlbumById(libraryId);
+          if (afterMonitor && afterMonitor.monitored === true) {
+            finalMonitored = true;
+          } else {
+            const putTarget = afterMonitor ?? live;
+            const updated = await this.requestJson('PUT', `/album/${libraryId}`, {
+              body: { ...putTarget, monitored: true },
+            });
+            if (updated && typeof updated === 'object' && !Array.isArray(updated)) {
+              finalMonitored = (updated as Record<string, unknown>).monitored === true;
+            }
+          }
+        } else {
+          finalMonitored = true;
+        }
+      } catch {
+        // Best-effort verification
+      }
+    }
+
+    let searchTriggered = input.search_on_add;
+    if (repairedMonitoring && input.search_on_add && libraryId > 0) {
+      try {
+        await this.triggerMusicSearchById(libraryId, 'album');
+        searchTriggered = true;
+      } catch {
+        // Initial POST /album addOptions already requested searchForNewAlbum
+      }
+    }
+
+    const createdArtist =
+      created.artist && typeof created.artist === 'object' && !Array.isArray(created.artist)
+        ? (created.artist as Record<string, unknown>)
+        : existingArtistObj;
+    const artistName =
+      typeof createdArtist.artistName === 'string' && createdArtist.artistName.trim()
+        ? createdArtist.artistName.trim()
+        : null;
+    const libraryArtistId =
+      typeof createdArtist.id === 'number' && createdArtist.id > 0
+        ? createdArtist.id
+        : typeof created.artistId === 'number' && created.artistId > 0
+          ? created.artistId
+          : null;
+
+    let year: number | null = null;
+    const rel = created.releaseDate ?? lookedUp.releaseDate;
+    if (typeof rel === 'string' && rel.trim()) {
+      const parsedMs = Date.parse(rel);
+      if (!Number.isNaN(parsedMs)) {
+        const y = new Date(parsedMs).getUTCFullYear();
+        if (y >= 1000 && y <= 2200) year = y;
+      }
+    }
+
+    return {
+      library_id: libraryId,
+      library_artist_id: libraryArtistId,
+      foreign_id: foreignId,
+      item_type: 'album',
+      title:
+        typeof created.title === 'string' && created.title.trim()
+          ? created.title.trim()
+          : albumTitle,
+      artist_name: artistName,
+      year,
+      monitored: finalMonitored,
+      search_triggered: searchTriggered,
+    };
+  }
 }
 
 export class ReadarrClient extends BaseArrClient {
@@ -3770,6 +4561,741 @@ export class WhisparrClient extends RadarrClient {
       return this.postCommand({ name: 'EpisodeSearch', episodeIds: [item.rawId] });
     }
     return super.triggerSearch(item);
+  }
+
+  async triggerWhisparrSearchById(itemId: number): Promise<CommandResult> {
+    if (!Number.isSafeInteger(itemId) || itemId <= 0) {
+      throw new ArrApiError('Invalid Whisparr item ID for search', 400, '/command');
+    }
+    if (this.whisparrMode === 'v2') {
+      return this.postCommand({ name: 'SeriesSearch', seriesId: itemId });
+    }
+    return this.postCommand({ name: 'MoviesSearch', movieIds: [itemId] });
+  }
+
+  private cleanWhisparrOverview(raw: unknown): string | null {
+    if (typeof raw !== 'string') return null;
+    const cleaned = raw
+      .replace(/<[^>]*>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return cleaned || null;
+  }
+
+  private unwrapWhisparrLookupEntry(raw: Record<string, unknown>): Record<string, unknown> {
+    const nested =
+      raw.movie && typeof raw.movie === 'object' && !Array.isArray(raw.movie)
+        ? (raw.movie as Record<string, unknown>)
+        : raw.scene && typeof raw.scene === 'object' && !Array.isArray(raw.scene)
+          ? (raw.scene as Record<string, unknown>)
+          : null;
+    if (!nested) return raw;
+    return {
+      ...nested,
+      ...(typeof nested.foreignId !== 'string' && typeof raw.foreignId === 'string'
+        ? { foreignId: raw.foreignId }
+        : {}),
+      ...(typeof nested.stashId !== 'string' && typeof raw.stashId === 'string'
+        ? { stashId: raw.stashId }
+        : {}),
+      ...(typeof nested.itemType !== 'string' && typeof raw.itemType === 'string'
+        ? { itemType: raw.itemType }
+        : {}),
+      ...(typeof nested.id !== 'number' && typeof raw.id === 'number' ? { id: raw.id } : {}),
+    };
+  }
+
+  private extractWhisparrForeignIds(rec: Record<string, unknown>): {
+    foreignId: string;
+    stashId: string | null;
+    tmdbId: number | null;
+  } {
+    const stashId =
+      typeof rec.stashId === 'string' && rec.stashId.trim() ? rec.stashId.trim() : null;
+    const tmdbId =
+      typeof rec.tmdbId === 'number' && Number.isSafeInteger(rec.tmdbId) && rec.tmdbId > 0
+        ? rec.tmdbId
+        : null;
+    const rawForeign = rec.foreignId;
+    const directForeign =
+      typeof rawForeign === 'string' && rawForeign.trim()
+        ? rawForeign.trim()
+        : typeof rawForeign === 'number' && Number.isSafeInteger(rawForeign) && rawForeign > 0
+          ? String(rawForeign)
+          : '';
+
+    const foreignId =
+      directForeign ||
+      stashId ||
+      (tmdbId !== null ? String(tmdbId) : '') ||
+      (typeof rec.tvdbId === 'number' && rec.tvdbId > 0 ? String(rec.tvdbId) : '') ||
+      (typeof rec.tpdbId === 'string' && rec.tpdbId.trim() ? rec.tpdbId.trim() : '');
+
+    return { foreignId, stashId, tmdbId };
+  }
+
+  private extractWhisparrPosterUrl(rec: Record<string, unknown>): string | null {
+    const direct =
+      this.sanitizeHttpUrl(rec.remotePoster) ?? this.sanitizeHttpUrl(rec.remoteCover);
+    if (direct) return direct;
+
+    if (Array.isArray(rec.images)) {
+      const preferredOrder = ['screenshot', 'poster', 'cover', 'fanart', 'banner', ''];
+      for (const wanted of preferredOrder) {
+        for (const rawImg of rec.images) {
+          if (!rawImg || typeof rawImg !== 'object' || Array.isArray(rawImg)) continue;
+          const img = rawImg as Record<string, unknown>;
+          const coverType =
+            typeof img.coverType === 'string' ? img.coverType.toLowerCase() : '';
+          if (wanted !== '' && coverType !== wanted) continue;
+          const url = this.sanitizeHttpUrl(img.remoteUrl) ?? this.sanitizeHttpUrl(img.url);
+          if (url) return url;
+        }
+      }
+    }
+    return null;
+  }
+
+  private extractWhisparrStudio(rec: Record<string, unknown>): string | null {
+    if (typeof rec.studioTitle === 'string' && rec.studioTitle.trim()) {
+      return rec.studioTitle.trim();
+    }
+    if (typeof rec.studio === 'string' && rec.studio.trim()) {
+      return rec.studio.trim();
+    }
+    if (rec.studio && typeof rec.studio === 'object' && !Array.isArray(rec.studio)) {
+      const s = rec.studio as Record<string, unknown>;
+      if (typeof s.title === 'string' && s.title.trim()) return s.title.trim();
+      if (typeof s.name === 'string' && s.name.trim()) return s.name.trim();
+    }
+    if (typeof rec.network === 'string' && rec.network.trim()) {
+      return rec.network.trim();
+    }
+    return null;
+  }
+
+  private extractWhisparrPerformers(rec: Record<string, unknown>): string[] {
+    if (!Array.isArray(rec.credits)) return [];
+    const seen = new Set<string>();
+    const names: string[] = [];
+    for (const rawCredit of rec.credits) {
+      if (!rawCredit || typeof rawCredit !== 'object' || Array.isArray(rawCredit)) continue;
+      const credit = rawCredit as Record<string, unknown>;
+      const performerObj =
+        credit.performer && typeof credit.performer === 'object' && !Array.isArray(credit.performer)
+          ? (credit.performer as Record<string, unknown>)
+          : null;
+      const candidate =
+        (typeof performerObj?.name === 'string' && performerObj.name.trim()) ||
+        (typeof credit.personName === 'string' && credit.personName.trim()) ||
+        (typeof credit.name === 'string' && credit.name.trim()) ||
+        '';
+      if (!candidate) continue;
+      const norm = candidate.toLowerCase();
+      if (seen.has(norm)) continue;
+      seen.add(norm);
+      names.push(candidate);
+      if (names.length >= 5) break;
+    }
+    return names;
+  }
+
+  private async fetchWhisparrV3LookupEndpoint(
+    endpoint: string,
+    params: Record<string, string>,
+  ): Promise<Record<string, unknown>[]> {
+    const data = await this.requestJson('GET', endpoint, { params });
+    if (!Array.isArray(data)) {
+      return [];
+    }
+    return data
+      .filter(
+        (entry): entry is Record<string, unknown> =>
+          Boolean(entry) && typeof entry === 'object' && !Array.isArray(entry),
+      )
+      .map((entry) => this.unwrapWhisparrLookupEntry(entry));
+  }
+
+  private async fetchWhisparrV3LookupRaw(
+    term: string,
+    typeFilter: WhisparrLookupTypeFilter,
+  ): Promise<{ record: Record<string, unknown>; hintType: 'scene' | 'movie' | null }[]> {
+    const fetchType = async (
+      kind: 'scene' | 'movie',
+    ): Promise<{ record: Record<string, unknown>; hintType: 'scene' | 'movie' }[]> => {
+      try {
+        const list = await this.fetchWhisparrV3LookupEndpoint(`/lookup/${kind}`, { term });
+        return list.map((record) => ({ record, hintType: kind }));
+      } catch (err) {
+        if (err instanceof ArrApiError && (err.statusCode === 404 || err.statusCode === 405)) {
+          const fallback = await this.fetchWhisparrV3LookupEndpoint('/movie/lookup', {
+            term,
+            itemType: kind,
+          });
+          return fallback.map((record) => ({ record, hintType: kind }));
+        }
+        throw err;
+      }
+    };
+
+    if (typeFilter === 'scene') {
+      return fetchType('scene');
+    }
+    if (typeFilter === 'movie') {
+      return fetchType('movie');
+    }
+
+    const [sceneOutcome, movieOutcome] = await Promise.allSettled([
+      fetchType('scene'),
+      fetchType('movie'),
+    ]);
+
+    const combined: { record: Record<string, unknown>; hintType: 'scene' | 'movie' | null }[] = [];
+    if (sceneOutcome.status === 'fulfilled') {
+      combined.push(...sceneOutcome.value);
+    }
+    if (movieOutcome.status === 'fulfilled') {
+      combined.push(...movieOutcome.value);
+    }
+
+    if (combined.length > 0) {
+      return combined;
+    }
+
+    // If both dedicated endpoints failed, fall back to unified /movie/lookup
+    if (sceneOutcome.status === 'rejected' && movieOutcome.status === 'rejected') {
+      try {
+        const unified = await this.fetchWhisparrV3LookupEndpoint('/movie/lookup', { term });
+        return unified.map((record) => ({ record, hintType: null }));
+      } catch {
+        throw sceneOutcome.reason;
+      }
+    }
+
+    return [];
+  }
+
+  private async lookupWhisparrV2Sites(term: string): Promise<WhisparrLookupItem[]> {
+    const data = await this.requestJson('GET', '/series/lookup', { params: { term } });
+    if (!Array.isArray(data)) {
+      throw new ArrApiError(
+        `Expected series lookup array from whisparr /series/lookup`,
+        null,
+        '/series/lookup',
+      );
+    }
+
+    const results: WhisparrLookupItem[] = [];
+    const seen = new Set<string>();
+
+    for (const raw of data) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const site = raw as Record<string, unknown>;
+      const ids = this.extractWhisparrForeignIds(site);
+      if (!ids.foreignId || seen.has(ids.foreignId)) continue;
+      seen.add(ids.foreignId);
+
+      const title =
+        typeof site.title === 'string' && site.title.trim()
+          ? site.title.trim()
+          : `Site #${ids.foreignId}`;
+      const libraryId =
+        typeof site.id === 'number' && Number.isSafeInteger(site.id) && site.id > 0
+          ? site.id
+          : null;
+      const inLibrary = libraryId !== null;
+      const stats =
+        site.statistics && typeof site.statistics === 'object' && !Array.isArray(site.statistics)
+          ? (site.statistics as Record<string, unknown>)
+          : null;
+      const epFileCount =
+        typeof stats?.episodeFileCount === 'number' ? Math.round(stats.episodeFileCount) : 0;
+      const epCount =
+        typeof stats?.episodeCount === 'number' ? Math.round(stats.episodeCount) : 0;
+      const sizeBytes =
+        typeof stats?.sizeOnDisk === 'number' && stats.sizeOnDisk > 0 ? stats.sizeOnDisk : null;
+
+      results.push({
+        foreign_id: ids.foreignId,
+        stash_id: ids.stashId,
+        tmdb_id: ids.tmdbId,
+        item_type: 'site',
+        title,
+        studio: this.extractWhisparrStudio(site),
+        performers: [],
+        year: typeof site.year === 'number' && site.year > 0 ? site.year : null,
+        release_date: null,
+        runtime_minutes:
+          typeof site.runtime === 'number' && site.runtime > 0 ? Math.round(site.runtime) : null,
+        overview: this.cleanWhisparrOverview(site.overview),
+        genres: Array.isArray(site.genres)
+          ? site.genres
+              .filter((g): g is string => typeof g === 'string' && g.trim().length > 0)
+              .map((g) => g.trim())
+              .slice(0, 4)
+          : [],
+        poster_url: this.extractWhisparrPosterUrl(site),
+        in_library: inLibrary,
+        library_id: libraryId,
+        has_file: epFileCount > 0 || (sizeBytes !== null && sizeBytes > 0),
+        monitored: inLibrary && site.monitored === true,
+        quality_profile_id:
+          typeof site.qualityProfileId === 'number' && site.qualityProfileId > 0
+            ? site.qualityProfileId
+            : null,
+        file_quality: null,
+        size_on_disk_bytes: sizeBytes,
+        cutoff_met: null,
+        episode_file_count: epFileCount,
+        episode_count: epCount,
+      });
+
+      if (results.length >= 30) break;
+    }
+
+    // Hydrate matched v2 sites via GET /series/{id}
+    const matchedIds = Array.from(
+      new Set(
+        results
+          .map((item) => item.library_id)
+          .filter((id): id is number => id !== null && id > 0),
+      ),
+    );
+    if (matchedIds.length > 0) {
+      const hydrated = new Map<number, Record<string, unknown>>();
+      const batchSize = 6;
+      for (let i = 0; i < matchedIds.length; i += batchSize) {
+        const chunk = matchedIds.slice(i, i + batchSize);
+        const settled = await Promise.allSettled(
+          chunk.map(async (seriesId) => {
+            const rec = await this.requestJson('GET', `/series/${seriesId}`);
+            return {
+              seriesId,
+              rec:
+                rec && typeof rec === 'object' && !Array.isArray(rec)
+                  ? (rec as Record<string, unknown>)
+                  : null,
+            };
+          }),
+        );
+        for (const outcome of settled) {
+          if (outcome.status === 'fulfilled' && outcome.value.rec) {
+            hydrated.set(outcome.value.seriesId, outcome.value.rec);
+          }
+        }
+      }
+
+      for (const item of results) {
+        if (item.library_id === null) continue;
+        const full = hydrated.get(item.library_id);
+        if (!full) continue;
+        const stats =
+          full.statistics && typeof full.statistics === 'object' && !Array.isArray(full.statistics)
+            ? (full.statistics as Record<string, unknown>)
+            : null;
+        if (typeof stats?.episodeFileCount === 'number') {
+          item.episode_file_count = Math.round(stats.episodeFileCount);
+        }
+        if (typeof stats?.episodeCount === 'number') {
+          item.episode_count = Math.round(stats.episodeCount);
+        }
+        if (typeof stats?.sizeOnDisk === 'number' && stats.sizeOnDisk > 0) {
+          item.size_on_disk_bytes = stats.sizeOnDisk;
+        }
+        item.has_file =
+          (item.episode_file_count ?? 0) > 0 ||
+          (item.size_on_disk_bytes !== null && item.size_on_disk_bytes > 0);
+        if (typeof full.monitored === 'boolean') {
+          item.monitored = full.monitored;
+        }
+      }
+    }
+
+    return results;
+  }
+
+  async lookupWhisparr(
+    term: string,
+    typeFilter: WhisparrLookupTypeFilter = 'all',
+  ): Promise<WhisparrLookupItem[]> {
+    const trimmed = term.trim();
+    if (!trimmed) return [];
+
+    if (this.whisparrMode === 'v2') {
+      return this.lookupWhisparrV2Sites(trimmed);
+    }
+
+    const rawEntries = await this.fetchWhisparrV3LookupRaw(trimmed, typeFilter);
+    const results: WhisparrLookupItem[] = [];
+    const seenKeys = new Set<string>();
+
+    for (const { record, hintType } of rawEntries) {
+      const ids = this.extractWhisparrForeignIds(record);
+      if (!ids.foreignId) continue;
+
+      const itemType: 'scene' | 'movie' =
+        hintType ?? detectWhisparrItemType(record);
+      const dedupeKey = `${itemType}:${ids.foreignId}`;
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+
+      const title =
+        typeof record.title === 'string' && record.title.trim()
+          ? record.title.trim()
+          : `${itemType === 'movie' ? 'Movie' : 'Scene'} #${ids.foreignId}`;
+
+      const releaseDate =
+        typeof record.releaseDate === 'string' && record.releaseDate.trim()
+          ? record.releaseDate.trim()
+          : null;
+      let year: number | null =
+        typeof record.year === 'number' && record.year >= 1900 && record.year <= 2200
+          ? record.year
+          : null;
+      if (year === null && releaseDate) {
+        const ms = Date.parse(releaseDate);
+        if (!Number.isNaN(ms)) {
+          const parsedYear = new Date(ms).getUTCFullYear();
+          if (parsedYear >= 1900 && parsedYear <= 2200) year = parsedYear;
+        }
+      }
+
+      const libraryId =
+        typeof record.id === 'number' && Number.isSafeInteger(record.id) && record.id > 0
+          ? record.id
+          : null;
+      const inLibrary = libraryId !== null;
+      const fileInfo = inLibrary
+        ? this.extractMovieFileInfo(record)
+        : {
+            hasFile: false,
+            fileQuality: null,
+            sizeOnDiskBytes: null,
+            hasMovieFileObject: false,
+          };
+
+      results.push({
+        foreign_id: ids.foreignId,
+        stash_id: ids.stashId,
+        tmdb_id: ids.tmdbId,
+        item_type: itemType,
+        title,
+        studio: this.extractWhisparrStudio(record),
+        performers: this.extractWhisparrPerformers(record),
+        year,
+        release_date: releaseDate,
+        runtime_minutes:
+          typeof record.runtime === 'number' && record.runtime > 0
+            ? Math.round(record.runtime)
+            : null,
+        overview: this.cleanWhisparrOverview(record.overview),
+        genres: Array.isArray(record.genres)
+          ? record.genres
+              .filter((g): g is string => typeof g === 'string' && g.trim().length > 0)
+              .map((g) => g.trim())
+              .slice(0, 4)
+          : [],
+        poster_url: this.extractWhisparrPosterUrl(record),
+        in_library: inLibrary,
+        library_id: libraryId,
+        has_file: fileInfo.hasFile,
+        monitored: inLibrary && record.monitored === true,
+        quality_profile_id:
+          typeof record.qualityProfileId === 'number' && record.qualityProfileId > 0
+            ? record.qualityProfileId
+            : null,
+        file_quality: fileInfo.fileQuality,
+        size_on_disk_bytes: fileInfo.sizeOnDiskBytes,
+        cutoff_met: null,
+      });
+
+      if (results.length >= 30) break;
+    }
+
+    // Hydrate matched library items via GET /movie/{id} and evaluate cutoff against quality profiles
+    const matchedIds = Array.from(
+      new Set(
+        results
+          .map((item) => item.library_id)
+          .filter((id): id is number => id !== null && id > 0),
+      ),
+    );
+
+    if (matchedIds.length > 0) {
+      const profilesPromise = this.getQualityProfiles().catch(
+        () => new Map<number, Record<string, unknown>>(),
+      );
+      const hydratedById = new Map<number, Record<string, unknown>>();
+      const batchSize = 6;
+      for (let i = 0; i < matchedIds.length; i += batchSize) {
+        const chunk = matchedIds.slice(i, i + batchSize);
+        const settled = await Promise.allSettled(
+          chunk.map(async (movieId) => ({
+            movieId,
+            record: await this.getMovieById(movieId),
+          })),
+        );
+        for (const outcome of settled) {
+          if (outcome.status === 'fulfilled' && outcome.value.record) {
+            hydratedById.set(outcome.value.movieId, outcome.value.record);
+          }
+        }
+      }
+
+      const profiles = await profilesPromise;
+
+      for (const item of results) {
+        if (item.library_id === null) continue;
+        const full = hydratedById.get(item.library_id);
+        if (!full) continue;
+
+        const fileInfo = this.extractMovieFileInfo(full);
+        item.has_file = fileInfo.hasFile;
+        item.file_quality = fileInfo.fileQuality;
+        item.size_on_disk_bytes = fileInfo.sizeOnDiskBytes;
+
+        if (typeof full.monitored === 'boolean') {
+          item.monitored = full.monitored;
+        }
+        if (typeof full.qualityProfileId === 'number' && full.qualityProfileId > 0) {
+          item.quality_profile_id = full.qualityProfileId;
+        }
+        if (fileInfo.hasFile && fileInfo.hasMovieFileObject && profiles.size > 0) {
+          item.cutoff_met = !isMovieCutoffUnmet(full, profiles);
+        } else {
+          item.cutoff_met = null;
+        }
+      }
+    }
+
+    return results;
+  }
+
+  private async findCanonicalWhisparrV3Item(
+    foreignId: string,
+    itemType: 'scene' | 'movie',
+    lookupHint?: string,
+  ): Promise<Record<string, unknown> | null> {
+    const terms: string[] = [];
+    const looksUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      foreignId,
+    );
+    const looksNumeric = /^\d+$/.test(foreignId);
+
+    if (looksUuid) {
+      terms.push(`stash:${foreignId}`, foreignId);
+    } else if (looksNumeric && itemType === 'movie') {
+      terms.push(`tmdb:${foreignId}`, foreignId);
+    } else {
+      terms.push(foreignId);
+    }
+
+    if (lookupHint && lookupHint.trim() && !terms.includes(lookupHint.trim())) {
+      terms.push(lookupHint.trim());
+    }
+
+    for (const term of terms) {
+      try {
+        const entries = await this.fetchWhisparrV3LookupRaw(term, itemType);
+        const match = entries.find(({ record }) => {
+          const ids = this.extractWhisparrForeignIds(record);
+          return (
+            ids.foreignId === foreignId ||
+            ids.stashId === foreignId ||
+            (ids.tmdbId !== null && String(ids.tmdbId) === foreignId)
+          );
+        });
+        if (match) return match.record;
+      } catch {
+        // Try next lookup term
+      }
+    }
+
+    return null;
+  }
+
+  async addWhisparrItem(input: AddWhisparrRequestInput): Promise<AddedWhisparrResult> {
+    const foreignId = input.foreign_id.trim();
+    if (!foreignId || foreignId.length > 128) {
+      throw new ArrApiError('A valid foreign_id is required.', 400, '/movie');
+    }
+
+    if (this.whisparrMode === 'v2') {
+      const searchTerms = [foreignId];
+      if (input.lookup_hint && input.lookup_hint.trim() !== foreignId) {
+        searchTerms.push(input.lookup_hint.trim());
+      }
+      let lookedUp: Record<string, unknown> | null = null;
+      for (const term of searchTerms) {
+        try {
+          const raw = await this.requestJson('GET', '/series/lookup', { params: { term } });
+          if (!Array.isArray(raw)) continue;
+          const found = raw.find((entry) => {
+            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+            const ids = this.extractWhisparrForeignIds(entry as Record<string, unknown>);
+            return ids.foreignId === foreignId;
+          });
+          if (found && typeof found === 'object') {
+            lookedUp = found as Record<string, unknown>;
+            break;
+          }
+        } catch {
+          // Try next term
+        }
+      }
+
+      if (!lookedUp) {
+        throw new ArrApiError(
+          `Could not find site "${foreignId}" via Whisparr lookup.`,
+          404,
+          '/series/lookup',
+        );
+      }
+      if (typeof lookedUp.id === 'number' && lookedUp.id > 0) {
+        throw new ArrApiError(
+          `"${String(lookedUp.title ?? foreignId)}" is already in your Whisparr library.`,
+          409,
+          '/series',
+        );
+      }
+
+      const title =
+        typeof lookedUp.title === 'string' && lookedUp.title.trim()
+          ? lookedUp.title.trim()
+          : `Site #${foreignId}`;
+
+      const payload: Record<string, unknown> = {
+        ...lookedUp,
+        title,
+        qualityProfileId: input.quality_profile_id,
+        rootFolderPath: input.root_folder_path.trim(),
+        monitored: input.monitored,
+        seasonFolder: true,
+        addOptions: {
+          monitor: 'all',
+          searchForMissingEpisodes: input.search_on_add,
+        },
+      };
+      delete payload.id;
+
+      const createdRaw = await this.requestJson('POST', '/series', { body: payload });
+      if (!createdRaw || typeof createdRaw !== 'object' || Array.isArray(createdRaw)) {
+        throw new ArrApiError(`Unexpected response from Whisparr when adding "${title}"`, null, '/series');
+      }
+      const created = createdRaw as Record<string, unknown>;
+      return {
+        library_id: typeof created.id === 'number' ? created.id : 0,
+        foreign_id: foreignId,
+        item_type: 'site',
+        title: typeof created.title === 'string' && created.title.trim() ? created.title.trim() : title,
+        studio: this.extractWhisparrStudio(created) ?? this.extractWhisparrStudio(lookedUp),
+        year: typeof created.year === 'number' && created.year > 0 ? created.year : null,
+        monitored: created.monitored === true,
+        has_file: false,
+        search_triggered: input.search_on_add,
+      };
+    }
+
+    // Whisparr v3 (Eros)
+    const itemType: 'scene' | 'movie' = input.item_type === 'movie' ? 'movie' : 'scene';
+    const lookedUp = await this.findCanonicalWhisparrV3Item(
+      foreignId,
+      itemType,
+      input.lookup_hint,
+    );
+    if (!lookedUp) {
+      throw new ArrApiError(
+        `Could not find ${itemType} "${foreignId}" via Whisparr lookup.`,
+        404,
+        `/lookup/${itemType}`,
+      );
+    }
+
+    if (typeof lookedUp.id === 'number' && lookedUp.id > 0) {
+      throw new ArrApiError(
+        `"${String(lookedUp.title ?? foreignId)}" is already in your Whisparr library.`,
+        409,
+        '/movie',
+      );
+    }
+
+    const ids = this.extractWhisparrForeignIds(lookedUp);
+    const title =
+      typeof lookedUp.title === 'string' && lookedUp.title.trim()
+        ? lookedUp.title.trim()
+        : `${itemType === 'movie' ? 'Movie' : 'Scene'} #${foreignId}`;
+
+    const payload: Record<string, unknown> = {
+      ...lookedUp,
+      title,
+      foreignId: ids.foreignId || foreignId,
+      ...(ids.stashId ? { stashId: ids.stashId } : {}),
+      ...(ids.tmdbId !== null ? { tmdbId: ids.tmdbId } : {}),
+      itemType,
+      qualityProfileId: input.quality_profile_id,
+      rootFolderPath: input.root_folder_path.trim(),
+      monitored: input.monitored,
+      addOptions: {
+        monitor: 'movieOnly',
+        searchForMovie: input.search_on_add,
+        addMethod: 'manual',
+      },
+    };
+    delete payload.id;
+
+    const createdRaw = await this.requestJson('POST', '/movie', { body: payload });
+    if (!createdRaw || typeof createdRaw !== 'object' || Array.isArray(createdRaw)) {
+      throw new ArrApiError(
+        `Unexpected response from Whisparr when adding "${title}"`,
+        null,
+        '/movie',
+      );
+    }
+
+    let created = createdRaw as Record<string, unknown>;
+    const createdId = typeof created.id === 'number' ? created.id : 0;
+    let searchTriggered = input.search_on_add;
+
+    // Post-add monitoring verification in case Whisparr defaulted monitored=false
+    if (input.monitored && createdId > 0 && created.monitored !== true) {
+      try {
+        const updatedRaw = await this.requestJson('PUT', `/movie/${createdId}`, {
+          body: { ...created, id: createdId, monitored: true },
+        });
+        if (updatedRaw && typeof updatedRaw === 'object' && !Array.isArray(updatedRaw)) {
+          created = updatedRaw as Record<string, unknown>;
+        }
+        if (input.search_on_add) {
+          await this.triggerWhisparrSearchById(createdId);
+          searchTriggered = true;
+        }
+      } catch (err) {
+        this.logger?.warning(
+          'search',
+          `Post-add monitoring enforcement failed for Whisparr "${title}" (#${createdId}): ${err instanceof Error ? err.message : String(err)}`,
+          this.instanceId,
+        );
+      }
+    }
+
+    const fileInfo = this.extractMovieFileInfo(created);
+    return {
+      library_id: createdId,
+      foreign_id: ids.foreignId || foreignId,
+      item_type: detectWhisparrItemType(created),
+      title:
+        typeof created.title === 'string' && created.title.trim() ? created.title.trim() : title,
+      studio: this.extractWhisparrStudio(created) ?? this.extractWhisparrStudio(lookedUp),
+      year:
+        typeof created.year === 'number' && created.year > 0
+          ? created.year
+          : typeof lookedUp.year === 'number' && lookedUp.year > 0
+            ? lookedUp.year
+            : null,
+      monitored: created.monitored === true,
+      has_file: fileInfo.hasFile,
+      search_triggered: searchTriggered,
+    };
   }
 }
 

@@ -461,6 +461,14 @@ export type ChaptarrMonitorOption =
   | 'existing'
   | 'none';
 export type ChaptarrMediaFormat = 'both' | 'ebook' | 'audiobook';
+export type LidarrMonitorOption =
+  | 'all'
+  | 'future'
+  | 'missing'
+  | 'existing'
+  | 'latest'
+  | 'first'
+  | 'none';
 
 export interface RootFolderOption {
   id: number;
@@ -492,6 +500,8 @@ export interface InstanceAddDefaults {
   chaptarr_metadata_profile_id: number;
   chaptarr_monitor: ChaptarrMonitorOption;
   chaptarr_media_format: ChaptarrMediaFormat;
+  lidarr_metadata_profile_id: number;
+  lidarr_monitor: LidarrMonitorOption;
   updated_at?: string;
 }
 
@@ -670,4 +680,126 @@ export interface TriggerMovieSearchResponse {
   status: string;
   pass_type?: PassType;
 }
+
+export type WhisparrItemType = 'scene' | 'movie' | 'site';
+export type WhisparrLookupTypeFilter = 'all' | 'scene' | 'movie';
+
+export interface WhisparrLookupItem {
+  foreign_id: string;
+  stash_id: string | null;
+  tmdb_id: number | null;
+  item_type: WhisparrItemType;
+  title: string;
+  studio: string | null;
+  performers: string[];
+  year: number | null;
+  release_date: string | null;
+  runtime_minutes: number | null;
+  overview: string | null;
+  genres: string[];
+  poster_url: string | null;
+  in_library: boolean;
+  library_id: number | null;
+  has_file: boolean;
+  monitored: boolean;
+  quality_profile_id: number | null;
+  file_quality: string | null;
+  size_on_disk_bytes: number | null;
+  cutoff_met: boolean | null;
+  episode_file_count?: number;
+  episode_count?: number;
+}
+
+export interface WhisparrLookupResponse {
+  instance_id: number;
+  query: string;
+  whisparr_mode: WhisparrMode;
+  results: WhisparrLookupItem[];
+}
+
+export interface AddWhisparrPayload {
+  foreign_id: string;
+  item_type: WhisparrItemType;
+  lookup_hint?: string;
+  root_folder_path: string;
+  quality_profile_id: number;
+  monitored: boolean;
+  search_on_add: boolean;
+}
+
+export interface AddedWhisparrResult {
+  library_id: number;
+  foreign_id: string;
+  item_type: WhisparrItemType;
+  title: string;
+  studio: string | null;
+  year: number | null;
+  monitored: boolean;
+  has_file: boolean;
+  search_triggered: boolean;
+}
+
+export type LidarrItemType = 'artist' | 'album';
+export type LidarrLookupTypeFilter = 'all' | 'artist' | 'album';
+
+export interface MusicLookupItem {
+  foreign_id: string;
+  item_type: LidarrItemType;
+  title: string;
+  artist_name: string | null;
+  foreign_artist_id: string | null;
+  album_type: string | null;
+  disambiguation: string | null;
+  year: number | null;
+  release_date: string | null;
+  overview: string | null;
+  genres: string[];
+  status: string | null;
+  rating: number | null;
+  poster_url: string | null;
+  in_library: boolean;
+  library_id: number | null;
+  library_artist_id: number | null;
+  monitored: boolean;
+  quality_profile_id: number | null;
+  metadata_profile_id: number | null;
+  has_file: boolean;
+  album_count: number;
+  track_file_count: number;
+  track_count: number;
+  total_track_count: number;
+  size_on_disk_bytes: number | null;
+}
+
+export interface MusicLookupResponse {
+  instance_id: number;
+  query: string;
+  results: MusicLookupItem[];
+}
+
+export interface AddMusicPayload {
+  foreign_id: string;
+  item_type: LidarrItemType;
+  lookup_hint?: string;
+  root_folder_path: string;
+  quality_profile_id: number;
+  metadata_profile_id: number;
+  monitor: LidarrMonitorOption;
+  monitored: boolean;
+  search_on_add: boolean;
+}
+
+export interface AddedMusicResult {
+  library_id: number;
+  library_artist_id: number | null;
+  foreign_id: string;
+  item_type: LidarrItemType;
+  title: string;
+  artist_name: string | null;
+  year: number | null;
+  monitored: boolean;
+  search_triggered: boolean;
+}
+
+
 

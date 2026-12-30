@@ -2,9 +2,13 @@ import type {
   AddBookPayload,
   AddedBookResult,
   AddedMovieResult,
+  AddedMusicResult,
   AddedSeriesResult,
+  AddedWhisparrResult,
   AddMoviePayload,
+  AddMusicPayload,
   AddSeriesPayload,
+  AddWhisparrPayload,
   AppSettings,
   BookLookupResponse,
   DashboardData,
@@ -13,9 +17,12 @@ import type {
   InstanceAddDefaults,
   InstanceAddOptionsResponse,
   InstanceFormPayload,
+  LidarrItemType,
+  LidarrLookupTypeFilter,
   LogEntry,
   LogLevel,
   MovieLookupResponse,
+  MusicLookupResponse,
   PassType,
   RunInstanceResponse,
   ScheduleRule,
@@ -25,6 +32,8 @@ import type {
   SeriesLookupResponse,
   TestConnectionResponse,
   TriggerMovieSearchResponse,
+  WhisparrLookupResponse,
+  WhisparrLookupTypeFilter,
 } from './types';
 
 async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
@@ -282,6 +291,71 @@ export const api = {
       {
         method: 'POST',
         body: JSON.stringify({ title, pass_type: passType }),
+      },
+    ),
+
+  lookupWhisparr: (
+    instanceId: number,
+    query: string,
+    typeFilter: WhisparrLookupTypeFilter = 'all',
+  ) => {
+    const qs = new URLSearchParams({ q: query });
+    if (typeFilter !== 'all') qs.set('type', typeFilter);
+    return apiRequest<WhisparrLookupResponse>(
+      `/api/instances/${instanceId}/lookup/whisparr?${qs.toString()}`,
+    );
+  },
+
+  addWhisparrItem: (instanceId: number, payload: AddWhisparrPayload) =>
+    apiRequest<{ item: AddedWhisparrResult }>(`/api/instances/${instanceId}/whisparr`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  triggerLibraryWhisparrSearch: (
+    instanceId: number,
+    itemId: number,
+    title?: string,
+    passType: PassType = 'missing',
+  ) =>
+    apiRequest<TriggerMovieSearchResponse>(
+      `/api/instances/${instanceId}/whisparr/${itemId}/search`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ title, pass_type: passType }),
+      },
+    ),
+
+  lookupMusic: (
+    instanceId: number,
+    query: string,
+    typeFilter: LidarrLookupTypeFilter = 'all',
+  ) => {
+    const qs = new URLSearchParams({ q: query });
+    if (typeFilter !== 'all') qs.set('type', typeFilter);
+    return apiRequest<MusicLookupResponse>(
+      `/api/instances/${instanceId}/lookup/music?${qs.toString()}`,
+    );
+  },
+
+  addMusicItem: (instanceId: number, payload: AddMusicPayload) =>
+    apiRequest<{ item: AddedMusicResult }>(`/api/instances/${instanceId}/music`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  triggerLibraryMusicSearch: (
+    instanceId: number,
+    itemId: number,
+    itemType: LidarrItemType,
+    title?: string,
+    passType: PassType = 'missing',
+  ) =>
+    apiRequest<TriggerMovieSearchResponse>(
+      `/api/instances/${instanceId}/music/${itemId}/search`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ item_type: itemType, title, pass_type: passType }),
       },
     ),
 };

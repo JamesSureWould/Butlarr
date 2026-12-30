@@ -8,6 +8,7 @@ import {
   CHAPTARR_MONITOR_OPTIONS,
   DEFAULT_API_VERSION_BY_APP,
   DEFAULT_SEARCH_TARGET_BY_APP,
+  LIDARR_MONITOR_OPTIONS,
   SONARR_MONITOR_OPTIONS,
   SONARR_SERIES_TYPES,
   type ApiVersion,
@@ -21,6 +22,7 @@ import {
   type InstanceCreateInput,
   type InstanceRecord,
   type InstanceUpdateInput,
+  type LidarrMonitorOption,
   type LogEntry,
   type LogLevel,
   type MediaType,
@@ -1687,6 +1689,21 @@ export class DatabaseStore {
         ? (rawChaptarrMediaFormat as ChaptarrMediaFormat)
         : 'both';
 
+    const rawLidarrMetadataProfileId = parsedExtra.lidarr_metadata_profile_id;
+    const lidarrMetadataProfileId =
+      typeof rawLidarrMetadataProfileId === 'number' &&
+      Number.isSafeInteger(rawLidarrMetadataProfileId) &&
+      rawLidarrMetadataProfileId > 0
+        ? rawLidarrMetadataProfileId
+        : 0;
+
+    const rawLidarrMonitor = parsedExtra.lidarr_monitor;
+    const lidarrMonitor: LidarrMonitorOption =
+      typeof rawLidarrMonitor === 'string' &&
+      (LIDARR_MONITOR_OPTIONS as readonly string[]).includes(rawLidarrMonitor)
+        ? (rawLidarrMonitor as LidarrMonitorOption)
+        : 'all';
+
     return {
       instance_id: row.instance_id,
       root_folder_path: row.root_folder_path,
@@ -1705,6 +1722,8 @@ export class DatabaseStore {
       chaptarr_metadata_profile_id: chaptarrMetadataProfileId,
       chaptarr_monitor: chaptarrMonitor,
       chaptarr_media_format: chaptarrMediaFormat,
+      lidarr_metadata_profile_id: lidarrMetadataProfileId,
+      lidarr_monitor: lidarrMonitor,
       updated_at: row.updated_at,
     };
   }
@@ -1772,6 +1791,19 @@ export class DatabaseStore {
         ? input.chaptarr_media_format
         : (existing?.chaptarr_media_format ?? 'both');
 
+    const lidarrMetadataProfileId =
+      typeof input.lidarr_metadata_profile_id === 'number' &&
+      Number.isSafeInteger(input.lidarr_metadata_profile_id) &&
+      input.lidarr_metadata_profile_id > 0
+        ? input.lidarr_metadata_profile_id
+        : (existing?.lidarr_metadata_profile_id ?? 0);
+
+    const lidarrMonitor: LidarrMonitorOption =
+      input.lidarr_monitor &&
+      (LIDARR_MONITOR_OPTIONS as readonly string[]).includes(input.lidarr_monitor)
+        ? input.lidarr_monitor
+        : (existing?.lidarr_monitor ?? 'all');
+
     const extraJson = JSON.stringify({
       sonarr_monitor: sonarrMonitor,
       sonarr_series_type: sonarrSeriesType,
@@ -1779,6 +1811,8 @@ export class DatabaseStore {
       chaptarr_metadata_profile_id: chaptarrMetadataProfileId,
       chaptarr_monitor: chaptarrMonitor,
       chaptarr_media_format: chaptarrMediaFormat,
+      lidarr_metadata_profile_id: lidarrMetadataProfileId,
+      lidarr_monitor: lidarrMonitor,
     });
     const now = utcNowIso();
 
